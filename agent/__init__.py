@@ -1,1 +1,1 @@
-"""Agent orchestration package for EVIDENCE AI."""
+"""EVIDENCE AI agent package."""
