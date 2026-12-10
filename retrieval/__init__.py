@@ -1,1 +1,1 @@
-"""Scientific evidence retrieval package."""
+"""Scientific retrieval package."""
