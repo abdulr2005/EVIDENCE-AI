@@ -1,0 +1,29 @@
+# Core
+numpy
+pandas
+scikit-learn
+scipy
+joblib
+python-dotenv
+pydantic
+
+# Retrieval
+sentence-transformers
+faiss-cpu
+
+# Agent and LLM integration
+langgraph
+langchain-core
+langchain-openai
+openai
+
+# App
+streamlit
+
+# Document and data utilities
+tqdm
+requests
+
+# Development and testing
+pytest
+ruff
