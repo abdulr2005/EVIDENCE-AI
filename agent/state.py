@@ -1,7 +1,4 @@
-"""Shared state schema for the EVIDENCE AI agent."""
-
-from typing import Any, TypedDict
-
+from typing import TypedDict
 
 class EvidenceItem(TypedDict, total=False):
     doc_id: str
@@ -10,7 +7,6 @@ class EvidenceItem(TypedDict, total=False):
     score: float
     label: str
     confidence: float
-
 
 class AgentState(TypedDict, total=False):
     claim: str
