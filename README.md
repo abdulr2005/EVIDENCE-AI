@@ -163,6 +163,35 @@ This is an interface contract only; the returned value above is illustrative, no
 
 No performance claims will be made until experiments have been run and results recorded.
 
+## Controlled retrieval corpus
+
+`ingestion/chunker.py` measures the 200-token target and 40-token overlap with
+the fast Hugging Face tokenizer `sentence-transformers/all-MiniLM-L6-v2`.
+This tokenizer is only used to count/slice text. Embeddings use Qwen3 through
+OpenRouter at 768 dimensions. Chunk windows prefer a complete sentence close to
+the token limit.
+
+To index a bounded sample (default 5,000 articles), set `OPENROUTER_API_KEY` in
+`.env` and run `python -m retrieval.index_corpus`. The archive and output paths
+use `ELSEVIER_ARCHIVE_PATH` and `FAISS_INDEX_PATH`; set
+`RETRIEVAL_ARTICLE_LIMIT` to change the sample size. Selection is deterministic
+and round-robins across Elsevier subject areas with a fixed seed; multi-area
+papers are counted once as articles. A `sample_manifest.json` records the
+selected paper metadata and area distribution. Article JSON is read directly
+from ZIP members. Embedding batches and checkpoint shards are stored
+under an adjacent ignored artifact directory, so a rerun reuses completed
+embeddings. The final FAISS index and `chunks.json` contain aligned vectors and
+source metadata. The small evaluation cases and Recall@5 helper live in
+`retrieval/evaluate_retrieval.py`; run `python -m retrieval.evaluate_retrieval`
+with a saved index and OpenRouter key.
+The included case is a smoke check, not a representative accuracy estimate.
+
+For the final 5,000-paper reference corpus, use fresh output and checkpoint paths:
+
+```bash
+python -m retrieval.index_corpus --archive data/raw/articles_json.zip --article-limit 5000 --batch-size 32 --sample-seed 42 --output artifacts/faiss_qwen_5000 --checkpoint-dir artifacts/checkpoints/qwen_5000
+```
+
 ## Security and data policy
 
 - Keep API keys in `.env`; never commit credentials.

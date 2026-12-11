@@ -27,3 +27,6 @@ requests
 # Development and testing
 pytest
 ruff
+faiss-cpu
+pymupdf
+openai
