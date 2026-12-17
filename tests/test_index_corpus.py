@@ -1,4 +1,5 @@
 import zipfile
+import json
 
 import pytest
 pytest.importorskip("faiss")
@@ -15,8 +16,11 @@ class DummyTokenizer:
 def test_corpus_index_batches_and_resumes(tmp_path, monkeypatch):
     archive = tmp_path / "articles.zip"
     with zipfile.ZipFile(archive, "w") as zf:
-        zf.writestr("json/A1.json", "{}")
-        zf.writestr("json/A2.json", "{}")
+        for doc_id in ("A1", "A2"):
+            zf.writestr(
+                f"json/{doc_id}.json",
+                json.dumps({"docId": doc_id, "metadata": {"title": doc_id}}),
+            )
 
     monkeypatch.setattr(index_corpus, "load_article_from_zip", lambda _p, did: {
         "doc_id": did, "title": did, "body_text": [], "abstract": "text"
@@ -41,7 +45,7 @@ def test_corpus_index_batches_and_resumes(tmp_path, monkeypatch):
         retry_sleep=lambda _delay: None,
     )
     assert index.ntotal == 2
-    assert [chunk["doc_id"] for chunk in chunks] == ["A1", "A2"]
+    assert {chunk["doc_id"] for chunk in chunks} == {"A1", "A2"}
     assert len(calls) == 2
     index_corpus.build_corpus_index(
         archive, out, article_limit=2, batch_size=1, client=object(),

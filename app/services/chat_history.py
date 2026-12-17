@@ -1,0 +1,113 @@
+"""Small session-state conversation store for the Research Workspace."""
+
+from datetime import datetime, timezone
+from uuid import uuid4
+
+
+CONVERSATIONS_KEY = "workspace_conversations"
+ACTIVE_CONVERSATION_KEY = "active_workspace_conversation"
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def create_conversation(session_state) -> dict:
+    conversation = {
+        "id": uuid4().hex,
+        "title": "New chat",
+        "created_at": _now(),
+        "updated_at": _now(),
+        "messages": [],
+        "document": None,
+        "attachment_token": None,
+        "attachment_nonce": 0,
+        "include_library": False,
+    }
+    conversations = list(session_state.get(CONVERSATIONS_KEY, []))
+    conversations.append(conversation)
+    session_state[CONVERSATIONS_KEY] = conversations
+    session_state[ACTIVE_CONVERSATION_KEY] = conversation["id"]
+    return conversation
+
+
+def get_conversations(session_state) -> list[dict]:
+    conversations = session_state.get(CONVERSATIONS_KEY)
+    if not isinstance(conversations, list):
+        conversations = []
+    if not conversations:
+        create_conversation(session_state)
+        conversations = session_state[CONVERSATIONS_KEY]
+    active_id = session_state.get(ACTIVE_CONVERSATION_KEY)
+    if not any(item.get("id") == active_id for item in conversations):
+        session_state[ACTIVE_CONVERSATION_KEY] = conversations[-1]["id"]
+    return conversations
+
+
+def get_active_conversation(session_state) -> dict:
+    conversations = get_conversations(session_state)
+    active_id = session_state[ACTIVE_CONVERSATION_KEY]
+    return next(item for item in conversations if item["id"] == active_id)
+
+
+def select_conversation(session_state, conversation_id: str) -> dict:
+    conversation = next(
+        (item for item in get_conversations(session_state) if item.get("id") == conversation_id),
+        None,
+    )
+    if conversation is None:
+        raise KeyError(f"Conversation not found: {conversation_id}")
+    session_state[ACTIVE_CONVERSATION_KEY] = conversation_id
+    return conversation
+
+
+def delete_conversation(session_state, conversation_id: str) -> None:
+    conversations = [
+        item for item in get_conversations(session_state)
+        if item.get("id") != conversation_id
+    ]
+    session_state[CONVERSATIONS_KEY] = conversations
+    if session_state.get(ACTIVE_CONVERSATION_KEY) == conversation_id:
+        if conversations:
+            session_state[ACTIVE_CONVERSATION_KEY] = conversations[-1]["id"]
+        else:
+            session_state.pop(ACTIVE_CONVERSATION_KEY, None)
+            create_conversation(session_state)
+
+
+def append_message(
+    session_state,
+    conversation_id: str,
+    role: str,
+    content: str,
+    *,
+    sources: list[dict] | None = None,
+    error: bool = False,
+) -> dict:
+    if role not in {"user", "assistant"}:
+        raise ValueError("Message role must be user or assistant.")
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Message content cannot be empty.")
+    conversation = next(
+        (item for item in get_conversations(session_state) if item.get("id") == conversation_id),
+        None,
+    )
+    if conversation is None:
+        raise KeyError(f"Conversation not found: {conversation_id}")
+    message = {
+        "role": role,
+        "content": content.strip(),
+        "sources": sources or [],
+        "error": bool(error),
+        "created_at": _now(),
+    }
+    conversation["messages"].append(message)
+    conversation["updated_at"] = message["created_at"]
+    if role == "user" and conversation["title"] == "New chat":
+        title = " ".join(content.split())
+        conversation["title"] = title[:52].rstrip() + ("…" if len(title) > 52 else "")
+    session_state[CONVERSATIONS_KEY] = [
+        item if item.get("id") != conversation_id else conversation
+        for item in session_state[CONVERSATIONS_KEY]
+    ]
+    return message

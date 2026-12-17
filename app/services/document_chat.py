@@ -1,0 +1,490 @@
+"""Document-aware retrieval helpers for the Research Assistant.
+
+Uploaded PDFs are extracted locally and chunked with page numbers intact. The
+chunks, temporary embeddings, and temporary FAISS index live only in the active
+Streamlit session; this module never writes a document to persistent storage or
+touches the permanent corpus index.
+
+External calls are limited to the passages needed for retrieval (batch
+embeddings) and the retrieved excerpts supplied to the answer model. The page
+must obtain explicit consent before any of these calls are made.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from typing import Callable, Iterable, Optional
+
+from openai import OpenAI
+
+from retrieval.embeddings import generate_embeddings
+from retrieval.retriever import search_chunks
+from retrieval.vector_store import build_faiss_index
+
+from app.services.config import get_llm_model, load_runtime_config
+
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+
+DOC_CHUNK_CHARS = 1100
+DOC_CHUNK_OVERLAP = 180
+DOC_TOP_K = 5
+LIBRARY_TOP_K = 4
+EMBED_BATCH_SIZE = 24
+MAX_HISTORY_MESSAGES = 6
+
+GAP_HINTS = (
+    "gap",
+    "gaps",
+    "limitation",
+    "limitations",
+    "future work",
+    "future research",
+    "open question",
+    "open questions",
+    "unaddressed",
+    "weak evidence",
+    "stronger evidence",
+    "missing",
+    "underexplored",
+)
+
+SYSTEM_PROMPT = """You are EVIDENCE-AI, a document-aware research assistant.
+
+STRICT EVIDENCE RULES
+1. Answer only from the evidence supplied in the current request.
+2. Never invent papers, authors, statistics, quotations, DOIs, page numbers,
+   findings, or citations.
+3. Uploaded-document evidence may be cited as (p. N) only when N is a supplied
+   page number. Library evidence is cited as (Library: short title, year).
+   Do not mention internal chunk identifiers in the answer.
+4. Never describe a library passage as part of the uploaded document, and never
+   describe an uploaded-document passage as library evidence.
+5. If the supplied evidence is insufficient, say so plainly. A missing result is
+   not evidence that something does not exist.
+6. Keep the answer focused and readable. Use short paragraphs or bullets.
+
+GAP ANALYSIS
+When the user asks about gaps, limitations, or missing evidence, separate the
+answer into exactly these parts when the evidence permits:
+- **Acknowledged by the authors** — only gaps or limitations the uploaded paper
+  explicitly states. If none are explicit, say that none were explicitly stated.
+- **Potential gaps inferred from this paper** — label each item as an inference
+  from the supplied text, not as a proven gap in the literature.
+- **Comparison with the local research library** — only when library evidence is
+  supplied. If library excerpts are supplied but do not address the document's
+  topic, say so explicitly. Otherwise state that no library comparison was
+  performed and that the analysis is limited to the uploaded document.
+Never present an inferred gap as an established gap in the scientific literature.
+For non-gap questions, refer to library passages only when they directly help
+answer the question; do not append a separate library-comparison section.
+"""
+
+
+def chunk_pages(
+    pages: Iterable[dict],
+    max_chars: int = DOC_CHUNK_CHARS,
+    overlap: int = DOC_CHUNK_OVERLAP,
+) -> list[dict]:
+    """Split extracted pages into overlapping, page-labelled chunks.
+
+    Chunk boundaries prefer paragraph and sentence breaks so retrieved excerpts
+    remain readable. Page numbers come from the extractor and are never guessed.
+    """
+    if max_chars < 200:
+        raise ValueError("max_chars must be at least 200.")
+    if overlap < 0 or overlap >= max_chars:
+        raise ValueError("overlap must be non-negative and smaller than max_chars.")
+
+    chunks: list[dict] = []
+    for page in pages:
+        raw = str(page.get("text") or "")
+        page_number = page.get("page_number")
+        if not raw.strip() or page_number in (None, ""):
+            continue
+
+        text = re.sub(r"[ \t]+", " ", raw)
+        text = re.sub(r"\n{3,}", "\n\n", text).strip()
+        start = 0
+        chunk_index = 0
+        while start < len(text):
+            end = min(start + max_chars, len(text))
+            if end < len(text):
+                window = text[start:end]
+                candidates = [
+                    window.rfind("\n\n"),
+                    window.rfind(". "),
+                    window.rfind("? "),
+                    window.rfind("! "),
+                    window.rfind("; "),
+                ]
+                cut = max(candidates)
+                if cut >= int(max_chars * 0.55):
+                    end = start + cut + 1
+            piece = text[start:end].strip()
+            if piece:
+                chunks.append(
+                    {
+                        "chunk_id": f"doc-p{page_number}-c{chunk_index}",
+                        "page_number": int(page_number),
+                        "chunk_index": chunk_index,
+                        "text": piece,
+                        "source": "Uploaded Document",
+                        "section": "Uploaded PDF",
+                    }
+                )
+                chunk_index += 1
+            if end >= len(text):
+                break
+            next_start = end - overlap
+            start = max(next_start, start + 1)
+    return chunks
+
+
+def is_gap_question(question: str) -> bool:
+    """Return whether the question asks for gap or limitation analysis."""
+    lowered = (question or "").lower()
+    return any(hint in lowered for hint in GAP_HINTS)
+
+
+def prepare_document_index(
+    chunks: list[dict],
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> tuple[object, list[list[float]]]:
+    """Embed document chunks and build an in-memory FAISS index.
+
+    The caller owns the result and must keep it session-scoped. The permanent
+    corpus index is never read or modified here.
+    """
+    if not chunks:
+        raise ValueError("The document has no extractable text chunks.")
+
+    from app.services.retrieval import get_embedding_client
+
+    client = get_embedding_client()
+    vectors: list[list[float]] = []
+    total = len(chunks)
+    for start in range(0, total, EMBED_BATCH_SIZE):
+        batch = chunks[start : start + EMBED_BATCH_SIZE]
+        batch_vectors = generate_embeddings(
+            client,
+            [chunk["text"] for chunk in batch],
+            task_type="RETRIEVAL_DOCUMENT",
+        )
+        vectors.extend(batch_vectors)
+        if progress:
+            progress(min(start + len(batch), total), total)
+
+    index = build_faiss_index(vectors)
+    return index, vectors
+
+
+def retrieve_document_context(
+    query: str,
+    index,
+    chunks: list[dict],
+    top_k: int = DOC_TOP_K,
+) -> list[dict]:
+    """Retrieve the most relevant uploaded-document passages for a question."""
+    from app.services.retrieval import get_embedding_client
+
+    if index is None or not chunks:
+        return []
+    client = get_embedding_client()
+    results = search_chunks(query, client, index, chunks, top_k=top_k)
+    for result in results:
+        result["source"] = "Uploaded Document"
+        result["source_label"] = "Uploaded Document"
+    return results
+
+
+def retrieve_library_context(query: str, top_k: int = LIBRARY_TOP_K) -> list[dict]:
+    """Retrieve passages from the permanent local corpus (read-only)."""
+    from app.services.retrieval import search_research_library
+
+    results = search_research_library(query, top_k=top_k)
+    for result in results:
+        result["source"] = "Local Research Library"
+        result["source_label"] = "Local Research Library"
+    return results
+
+
+def build_context_block(doc_hits: list[dict], library_hits: list[dict]) -> str:
+    """Format retrieved passages for the answer model."""
+    sections: list[str] = []
+
+    if doc_hits:
+        parts = ["UPLOADED DOCUMENT EXCERPTS"]
+        for hit in doc_hits:
+            page = hit.get("page_number", "unknown")
+            parts.append(
+                f"[Uploaded Document | page {page}]\n"
+                f"{hit.get('text', '')}"
+            )
+        sections.append("\n\n".join(parts))
+
+    if library_hits:
+        parts = ["LOCAL RESEARCH LIBRARY EXCERPTS"]
+        for hit in library_hits:
+            year = hit.get("publication_year") or "year not available"
+            section = hit.get("section") or "section not available"
+            parts.append(
+                f"[Library | {hit.get('title', 'Untitled')} | {year} | {section}]\n"
+                f"{hit.get('text', '')}"
+            )
+        sections.append("\n\n".join(parts))
+
+    if not sections:
+        return "NO EVIDENCE WAS RETRIEVED."
+    return "\n\n---\n\n".join(sections)
+
+
+def build_question_prompt(
+    question: str,
+    context_block: str,
+    *,
+    has_document: bool,
+    document_name: str,
+    has_library: bool,
+    gap_mode: bool,
+) -> str:
+    """Compose the user-turn payload containing question and evidence."""
+    scope_lines = [
+        f"Active uploaded document: {document_name}" if has_document else "No uploaded document.",
+        "Local research library evidence is included."
+        if has_library
+        else "No local research library evidence is included.",
+    ]
+    if gap_mode:
+        scope_lines.append(
+            "This is a gap-analysis question. Follow the GAP ANALYSIS rules."
+        )
+    if has_document and not has_library:
+        scope_lines.append(
+            "State clearly that the analysis is limited to the uploaded document."
+        )
+    return (
+        "QUESTION\n"
+        f"{question}\n\n"
+        "SCOPE\n"
+        + "\n".join(scope_lines)
+        + "\n\nEVIDENCE\n"
+        + context_block
+    )
+
+
+def _answer_messages(
+    question: str,
+    doc_hits: list[dict],
+    library_hits: list[dict],
+    history: Optional[list[dict]],
+    *,
+    has_document: bool,
+    document_name: str,
+) -> list[dict]:
+    gap_mode = is_gap_question(question)
+    context_block = build_context_block(doc_hits, library_hits)
+    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    for message in (history or [])[-MAX_HISTORY_MESSAGES:]:
+        role = message.get("role")
+        content = str(message.get("content") or "").strip()
+        if role in ("user", "assistant") and content:
+            messages.append({"role": role, "content": content[:4000]})
+
+    messages.append(
+        {
+            "role": "user",
+            "content": build_question_prompt(
+                question,
+                context_block,
+                has_document=has_document,
+                document_name=document_name or "the uploaded document",
+                has_library=bool(library_hits),
+                gap_mode=gap_mode,
+            ),
+        }
+    )
+    return messages
+
+
+def _require_generation_config() -> tuple[str, str]:
+    load_runtime_config()
+    api_key = os.getenv("OPENROUTER_API_KEY")
+    model = get_llm_model()
+    if not api_key:
+        raise RuntimeError("OpenRouter API key is not configured.")
+    if not model or model == "Not configured":
+        raise RuntimeError("OPENROUTER_MODEL is not configured.")
+    return api_key, model
+
+
+def _chunk_delta_text(chunk) -> str:
+    choices = getattr(chunk, "choices", None)
+    if not choices:
+        return ""
+    choice = choices[0]
+    delta = getattr(choice, "delta", None)
+    if delta is None:
+        message = getattr(choice, "message", None)
+        content = getattr(message, "content", None) if message is not None else None
+    else:
+        content = getattr(delta, "content", None)
+    return content if isinstance(content, str) else ""
+
+
+def generate_answer(
+    question: str,
+    doc_hits: list[dict],
+    library_hits: list[dict],
+    history: Optional[list[dict]] = None,
+    *,
+    has_document: bool,
+    document_name: str = "",
+) -> str:
+    """Generate an evidence-grounded answer with the configured OpenRouter model.
+
+    Only retrieved excerpts are sent to the model; the full document is never
+    included in an answer request.
+    """
+    if not doc_hits and not library_hits:
+        if has_document:
+            return (
+                "I could not retrieve relevant passages from the uploaded document. "
+                "No evidence-grounded answer can be provided for this question."
+            )
+        return (
+            "I could not retrieve relevant passages from the local research library. "
+            "No evidence-grounded answer can be provided for this question."
+        )
+
+    api_key, model = _require_generation_config()
+    messages = _answer_messages(
+        question,
+        doc_hits,
+        library_hits,
+        history,
+        has_document=has_document,
+        document_name=document_name,
+    )
+
+    client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.2,
+            max_tokens=1200,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"Answer generation failed: {exc}") from exc
+    if not response.choices:
+        raise RuntimeError("The model returned no choices.")
+    content = (response.choices[0].message.content or "").strip()
+    if not content:
+        raise RuntimeError("The model returned an empty response.")
+    return content
+
+
+def generate_answer_stream(
+    question: str,
+    doc_hits: list[dict],
+    library_hits: list[dict],
+    history: Optional[list[dict]] = None,
+    *,
+    has_document: bool,
+    document_name: str = "",
+):
+    """Yield real answer tokens from the configured OpenRouter streaming API."""
+    if not doc_hits and not library_hits:
+        if has_document:
+            yield (
+                "I could not retrieve relevant passages from the uploaded document. "
+                "No evidence-grounded answer can be provided for this question."
+            )
+        else:
+            yield (
+                "I could not retrieve relevant passages from the local research library. "
+                "No evidence-grounded answer can be provided for this question."
+            )
+        return
+
+    api_key, model = _require_generation_config()
+    messages = _answer_messages(
+        question,
+        doc_hits,
+        library_hits,
+        history,
+        has_document=has_document,
+        document_name=document_name,
+    )
+
+    client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    try:
+        stream = client.chat.completions.create(
+            model=model,
+            messages=messages,
+            temperature=0.2,
+            max_tokens=1200,
+            stream=True,
+        )
+        yielded = False
+        for chunk in stream:
+            text = _chunk_delta_text(chunk)
+            if text:
+                yielded = True
+                yield text
+    except Exception as exc:
+        raise RuntimeError(f"Answer generation failed: {exc}") from exc
+    if not yielded:
+        raise RuntimeError("The model returned an empty response.")
+
+
+def source_record(hit: dict, *, uploaded: bool) -> dict:
+    """Build a display-safe source record from a retrieval hit."""
+    text = str(hit.get("text") or "")
+    if uploaded:
+        page = hit.get("page_number")
+        return {
+            "source": "Uploaded Document",
+            "label": f"Uploaded document · p. {page}",
+            "page_number": page,
+            "title": hit.get("title") or "",
+            "doc_id": hit.get("doc_id"),
+            "chunk_id": hit.get("chunk_id"),
+            "doi": hit.get("doi"),
+            "section": hit.get("section") or "Uploaded PDF",
+            "text": text,
+            "similarity_score": hit.get("similarity_score"),
+        }
+    title = hit.get("title") or "Untitled"
+    year = hit.get("publication_year") or "Year not available"
+    return {
+        "source": "Local Research Library",
+        "label": f"Local Research Library · {title} · {year}",
+        "page_number": None,
+        "title": title,
+        "doc_id": hit.get("doc_id"),
+        "chunk_id": hit.get("chunk_id"),
+        "doi": hit.get("doi"),
+        "section": hit.get("section") or "Section not available",
+        "text": text,
+        "similarity_score": hit.get("similarity_score"),
+    }
+
+
+__all__ = [
+    "chunk_pages",
+    "is_gap_question",
+    "prepare_document_index",
+    "retrieve_document_context",
+    "retrieve_library_context",
+    "build_context_block",
+    "build_question_prompt",
+    "generate_answer",
+    "generate_answer_stream",
+    "source_record",
+    "DOC_CHUNK_CHARS",
+    "DOC_TOP_K",
+    "LIBRARY_TOP_K",
+]

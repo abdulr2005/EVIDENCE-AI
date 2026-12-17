@@ -39,3 +39,7 @@ htmlcov/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local PDF test files
+/cjch.pdf
+/test_review_2pages.pdf

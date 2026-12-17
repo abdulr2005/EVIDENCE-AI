@@ -1,0 +1,46 @@
+"""Runtime configuration helpers for the UI layer.
+
+The application reads configuration through the same dotenv mechanism used by
+the backend runtime. No secret values are ever returned to the UI.
+"""
+
+import os
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+
+_PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def load_runtime_config() -> None:
+    """Load the project runtime configuration into the process environment.
+
+    This mirrors ``agent.runtime.create_agent`` and never inspects or logs the
+    contents of the configuration file.
+    """
+    load_dotenv(dotenv_path=_PROJECT_ROOT / ".env", override=False)
+
+
+def is_api_configured() -> bool:
+    """Return whether an OpenRouter API key is present (never the value)."""
+    load_runtime_config()
+    return bool(os.getenv("OPENROUTER_API_KEY"))
+
+
+def get_index_path() -> str:
+    """Return the configured FAISS index path."""
+    load_runtime_config()
+    return os.getenv("FAISS_INDEX_PATH", "artifacts/faiss_qwen_5000")
+
+
+def get_llm_model() -> str:
+    """Return the configured LLM model identifier."""
+    load_runtime_config()
+    return os.getenv("OPENROUTER_MODEL", "Not configured")
+
+
+def get_retrieval_top_k() -> str:
+    """Return the configured default retrieval count."""
+    load_runtime_config()
+    return os.getenv("RETRIEVAL_TOP_K", "5")

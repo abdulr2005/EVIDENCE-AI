@@ -1,10 +1,403 @@
 from agent.state import AgentState
+from retrieval.retriever import search_chunks
 
-def retrieve_node(state: AgentState) -> AgentState:
-    raise NotImplementedError("Retrieval integration is pending.")
 
-def classify_node(state: AgentState) -> AgentState:
-    raise NotImplementedError("Connect teammate ML prediction module after model export.")
+def _stream_writer():
+    try:
+        from langgraph.config import get_stream_writer
 
-def generate_node(state: AgentState) -> AgentState:
-    raise NotImplementedError("LLM generation integration is pending.")
+        return get_stream_writer()
+    except Exception:
+        return None
+
+
+def _emit_stream_event(event: dict) -> None:
+    writer = _stream_writer()
+    if writer is None:
+        return
+    try:
+        writer(event)
+    except Exception:
+        return
+
+
+def retrieve_node(
+    state: AgentState,
+    *,
+    client,
+    index,
+    chunks,
+    top_k: int = 5,
+) -> dict:
+    question = state.get("research_question") or state.get("claim")
+    if not question:
+        return {"retrieved_evidence": [], "errors": ["Research question is missing."]}
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "retrieve",
+            "message": "Retrieving passages from the local research library...",
+        }
+    )
+    try:
+        evidence = search_chunks(
+            query=question,
+            client=client,
+            index=index,
+            chunks=chunks,
+            top_k=top_k,
+        )
+    except Exception as exc:
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "retrieve",
+                "message": f"Evidence retrieval failed: {exc}",
+                "level": "error",
+            }
+        )
+        return {"retrieved_evidence": [], "errors": [f"Evidence retrieval failed: {exc}"]}
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "retrieve",
+            "message": f"Retrieved {len(evidence)} passages from the local research library.",
+        }
+    )
+    return {"retrieved_evidence": evidence}
+
+
+def _validated_prediction(prediction) -> tuple[str, float]:
+    if not isinstance(prediction, dict):
+        raise ValueError("ML verifier must return a mapping.")
+    label = prediction.get("label")
+    if "confidence" not in prediction:
+        raise ValueError("ML verifier response must include confidence.")
+    confidence = float(prediction["confidence"])
+    if label not in {"SUPPORT", "CONTRADICT", "NEI"}:
+        raise ValueError(f"Invalid classification label: {label}")
+    if not 0 <= confidence <= 1:
+        raise ValueError("Confidence must be between 0 and 1.")
+    return label, confidence
+
+
+def classify_node(state: AgentState, *, predict_fn=None, predict_batch_fn=None) -> dict:
+    """Gate retrieved passages by relevance, then adapt the ML callable contract."""
+    from app.services.relevance import assess_evidence_relevance
+
+    claim = state.get("claim") or state.get("research_question")
+    if not claim or not claim.strip():
+        raise ValueError("Claim is missing.")
+
+    evidence_items = state.get("retrieved_evidence", [])
+    if not evidence_items:
+        return {
+            "classified_evidence": [],
+            "excluded_evidence": [],
+            "supporting_evidence": [],
+            "contradicting_evidence": [],
+            "insufficient_evidence": [],
+        }
+
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "classify",
+            "message": "Checking passage relevance before local classification...",
+        }
+    )
+    assessed = assess_evidence_relevance(claim.strip(), evidence_items)
+    relevant = [item for item in assessed if item["relevance_status"] == "relevant"]
+    excluded = [
+        {
+            **item,
+            "verification_status": "excluded_irrelevant",
+            "excluded_reason": item["relevance_reason"],
+        }
+        for item in assessed
+        if item["relevance_status"] == "irrelevant"
+    ]
+
+    predictions = []
+    if relevant:
+        if predict_batch_fn is not None:
+            predictions = predict_batch_fn(claim, [item["text"] for item in relevant])
+        elif predict_fn is not None:
+            predictions = [predict_fn(claim, item["text"]) for item in relevant]
+        else:
+            raise ValueError("No ML verifier adapter is configured.")
+        if len(predictions) != len(relevant):
+            raise ValueError("ML verifier prediction count does not match evidence count.")
+
+    classified = []
+    supporting = []
+    contradicting = []
+    insufficient = []
+    prediction_iter = iter(predictions)
+    for item in assessed:
+        status = item["relevance_status"]
+        if status == "irrelevant":
+            continue
+        if status == "ambiguous":
+            gated = {
+                **item,
+                "label": "NEI",
+                "confidence": None,
+                "probabilities": {},
+                "verification_status": "needs_review",
+                "label_source": "relevance_gate",
+                "needs_review": True,
+            }
+            classified.append(gated)
+            insufficient.append(gated)
+            continue
+        label, confidence = _validated_prediction(next(prediction_iter))
+        classified_item = {
+            **item,
+            "label": label,
+            "confidence": confidence,
+            "verification_status": "classified",
+            "label_source": "deberta",
+        }
+        classified.append(classified_item)
+        {"SUPPORT": supporting, "CONTRADICT": contradicting, "NEI": insufficient}[label].append(
+            classified_item
+        )
+
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "classify",
+            "message": (
+                f"Relevance gate: {len(relevant)} relevant, {len(excluded)} excluded, "
+                f"{sum(1 for item in classified if item.get('label_source') == 'relevance_gate')} "
+                "needs review passages."
+            ),
+        }
+    )
+    return {
+        "classified_evidence": classified,
+        "excluded_evidence": excluded,
+        "supporting_evidence": supporting,
+        "contradicting_evidence": contradicting,
+        "insufficient_evidence": insufficient,
+    }
+
+
+def _insufficient_claim_verification_report(state: AgentState) -> str:
+    excluded_count = len(state.get("excluded_evidence") or [])
+    review_count = sum(
+        1
+        for item in (state.get("classified_evidence") or [])
+        if item.get("verification_status") == "needs_review"
+    )
+    if review_count and not excluded_count:
+        return (
+            "Insufficient evidence: the retrieved passages could not be confirmed as "
+            "relevant to this claim and were marked for manual review. The local "
+            "verifier was not applied, which does not mean the claim is false."
+        )
+    return (
+        "Insufficient evidence: no retrieved passage was judged relevant to this claim, "
+        "so the local verifier was not applied. This does not mean the claim is false."
+    )
+
+
+def _collect_sources(evidence_items: list[dict]) -> list[dict]:
+    sources = []
+    seen_chunks = set()
+    for item in evidence_items:
+        key = item.get("chunk_id") or (item.get("doc_id"), item.get("section"), item.get("text"))
+        if key in seen_chunks:
+            continue
+        seen_chunks.add(key)
+        sources.append({
+            "doc_id": item.get("doc_id"),
+            "title": item.get("title", ""),
+            "doi": item.get("doi"),
+            "publication_year": item.get("publication_year"),
+            "section": item.get("section"),
+            "chunk_id": item.get("chunk_id"),
+            "page_number": item.get("page_number"),
+            "excerpt": item.get("text", ""),
+        })
+    return sources
+
+
+def _delta_text(chunk) -> str:
+    choices = getattr(chunk, "choices", None)
+    if not choices:
+        return ""
+    delta = getattr(choices[0], "delta", None)
+    if delta is None:
+        message = getattr(choices[0], "message", None)
+        content = getattr(message, "content", None) if message is not None else None
+    else:
+        content = getattr(delta, "content", None)
+    return content if isinstance(content, str) else ""
+
+
+def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
+    from agent.prompts import SYSTEM_PROMPT
+
+    question = state.get("research_question") or state.get("claim")
+    if not question:
+        return {"final_report": "Please provide a research question.", "sources": []}
+
+    classified_present = "classified_evidence" in state
+    if classified_present:
+        classified_items = list(state.get("classified_evidence") or [])
+        evidence_items = [
+            item
+            for item in classified_items
+            if item.get("verification_status") != "needs_review"
+        ]
+        if state.get("intent") == "claim_verification" and not evidence_items:
+            return {
+                "final_report": _insufficient_claim_verification_report(state),
+                "sources": [],
+            }
+    else:
+        evidence_items = list(state.get("retrieved_evidence") or [])
+
+    if not evidence_items:
+        errors = state.get("errors", [])
+        detail = f" Retrieval detail: {errors[-1]}" if errors else ""
+        return {
+            "final_report": (
+                "I could not retrieve relevant evidence from the local research corpus. "
+                "No evidence-grounded answer can be provided." + detail
+            ),
+            "sources": [],
+        }
+
+    evidence_context = []
+    for item in evidence_items:
+        review_note = (
+            " (needs manual review; relevance unclear)"
+            if item.get("verification_status") == "needs_review"
+            else ""
+        )
+        evidence_context.append(
+            f"Document ID: {item.get('doc_id', 'not available')}\n"
+            f"Title: {item.get('title', 'not available')}\n"
+            f"Section: {item.get('section', 'not available')}\n"
+            f"Page: {item.get('page_number') or 'not available'}\n"
+            f"Chunk ID: {item.get('chunk_id', 'not available')}\n"
+            f"Classification: {item.get('label') or 'not run'}{review_note}\n"
+            f"Evidence excerpt:\n{item.get('text', '')}"
+        )
+
+    user_prompt = (
+        f"Research question:\n{question}\n\n"
+        f"Requested analysis type: {state.get('analysis_type', 'research_question')}\n\n"
+        "Retrieved evidence:\n"
+        + "\n\n---\n\n".join(evidence_context)
+        + "\n\nWrite a concise structured research summary using only these passages. "
+        "Distinguish source facts from your synthesis. Discuss disagreement or "
+        "limitations only when supported. Describe gaps only as gaps in this "
+        "retrieved corpus, never as globally established. Cite document IDs and "
+        "do not invent page numbers or references. Treat multiple passages from "
+        "one document as within-paper evidence, not independent replications."
+    )
+    analysis_guidance = {
+        "paper_summary": (
+            " Summarize the reported objectives, methods, findings, and limitations "
+            "only where those details appear in the passages."
+        ),
+        "literature_comparison": (
+            " Compare papers by objective, method, finding, and stated limitation "
+            "where the retrieved sources provide those details. Attribute each point "
+            "to its document ID and explain supported conflicts."
+        ),
+        "gap_analysis": (
+            " Separate author-stated limitations from potential gaps inferred from "
+            "these retrieved passages. State that the indexed corpus cannot establish "
+            "whether a gap exists across all literature."
+        ),
+    }
+    user_prompt += analysis_guidance.get(state.get("analysis_type"), "")
+    history = state.get("conversation_history", [])[-6:]
+    if history:
+        prior_turns = []
+        for turn in history:
+            role = turn.get("role")
+            content = str(turn.get("content") or "").strip()
+            if role in {"user", "assistant"} and content:
+                prior_turns.append(f"{role.title()}: {content[:3000]}")
+        if prior_turns:
+            user_prompt += (
+                "\n\nConversation context (context only; cite only current retrieved evidence):\n"
+                + "\n".join(prior_turns)
+            )
+
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user", "content": user_prompt},
+    ]
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "generate",
+            "message": f"Generating answer with {model}...",
+        }
+    )
+
+    report = ""
+    if state.get("stream_generation"):
+        writer = _stream_writer()
+        try:
+            response = llm_client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.2,
+                stream=True,
+            )
+            chunks = []
+            for chunk in response:
+                text = _delta_text(chunk)
+                if text:
+                    chunks.append(text)
+                    if writer is not None:
+                        writer({"type": "token", "text": text})
+            report = "".join(chunks)
+        except Exception as exc:
+            _emit_stream_event(
+                {
+                    "type": "error",
+                    "stage": "generate",
+                    "message": f"Answer generation failed: {exc}",
+                }
+            )
+            return {"final_report": f"Answer generation failed: {exc}", "sources": []}
+    else:
+        try:
+            response = llm_client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=0.2,
+            )
+            report = response.choices[0].message.content
+        except Exception as exc:
+            return {"final_report": f"Answer generation failed: {exc}", "sources": []}
+
+    if not report or not report.strip():
+        _emit_stream_event(
+            {
+                "type": "error",
+                "stage": "generate",
+                "message": "The model returned an empty answer.",
+            }
+        )
+        return {"final_report": "The model returned an empty answer.", "sources": []}
+
+    if state.get("intent") == "claim_verification" and not state.get("classified_evidence"):
+        report = (
+            "The ML claim-verification component is not connected, so this is a "
+            "source-based summary and not a claim-verification result.\n\n" + report
+        )
+
+    return {
+        "final_report": report.strip(),
+        "sources": _collect_sources(evidence_items),
+    }
