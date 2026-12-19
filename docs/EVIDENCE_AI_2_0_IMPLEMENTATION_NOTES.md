@@ -128,10 +128,11 @@ working if the optional custom-component API is unavailable.
 
 **Phase 3 — Incremental corpus sync**
 
-- Add `ingestion/sync_corpus.py`, `ingestion/index_versioning.py` and
-  `docs/CORPUS_SYNC.md`.
+- Add `ingestion/sync_corpus.py`, `ingestion/index_versioning.py`,
+  `ingestion/discover_candidates.py` (provider-driven discovery + review
+  queue; metadata/abstract only) and `docs/CORPUS_SYNC.md`.
 - Add pointer-based active index resolution (original artifacts untouched).
-- Add `tests/test_sync_corpus.py`.
+- Add `tests/test_sync_corpus.py`, `tests/test_discover_candidates.py`.
 
 **Phase 4 — OCR, layout, tables, equations**
 
@@ -151,8 +152,16 @@ working if the optional custom-component API is unavailable.
 
 **Phase 6 — Docs, regression, smoke checks**
 
-- Update `README.md`, `docs/ARCHITECTURE.md`, `.env.example`.
-- Run full suite and manual Streamlit smoke checks.
+- Update `README.md`, `docs/ARCHITECTURE.md`, `docs/CORPUS_SYNC.md`,
+  `.env.example`, `requirements.txt` (optional extras documented as comments).
+- Add `app/services/session_safety.py`, `tests/test_session_safety.py`
+  (bounded/validated session state, explicit session clearing), and
+  `tools/smoke_test_pages.py` (renders every routed page through
+  `streamlit.testing.v1.AppTest`).
+- Add `ingestion/discover_candidates.py`, `tests/test_discover_candidates.py`
+  (provider-driven discovery review queue; metadata/abstract only).
+- Run full suite and manual Streamlit smoke checks; record results in the
+  final agent report.
 
 ### Guardrails / non-goals
 

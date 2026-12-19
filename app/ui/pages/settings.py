@@ -9,7 +9,9 @@ import streamlit as st
 
 from app.services.agent import get_agent_config
 from app.services.retrieval import get_index_and_chunks
+from app.services.session_safety import clear_session_data
 from app.styles.theme import render_notice, render_page_header, render_stat_item
+from ml.calibration import get_calibration_status
 from retrieval.embeddings import EMBEDDING_DIMENSION, MODEL_NAME
 
 
@@ -81,6 +83,33 @@ def render_settings() -> None:
         verifier_path / "model.safetensors"
     ).is_file()
     planning_enabled = bool(config.get("query_planning_enabled", True))
+    try:
+        calibration = get_calibration_status()
+    except Exception:
+        calibration = {
+            "enabled": False,
+            "available": False,
+            "reason": "status_error",
+            "temperature": None,
+        }
+    if calibration.get("available"):
+        calibration_temperature = calibration.get("temperature")
+        if isinstance(calibration_temperature, (int, float)) and not isinstance(
+            calibration_temperature, bool
+        ):
+            calibration_text = (
+                "Active · temperature scaling "
+                f"(T={float(calibration_temperature):.2f})"
+            )
+        else:
+            calibration_text = "Active · temperature scaling"
+    elif calibration.get("enabled"):
+        calibration_text = (
+            "Requested but unavailable "
+            f"({calibration.get('reason', 'unknown')})"
+        )
+    else:
+        calibration_text = "Disabled (default) · uncalibrated softmax"
     external = config.get("external_search") or {}
     external_enabled = bool(external.get("enabled"))
     provider_labels = external.get("provider_labels") or []
@@ -96,6 +125,7 @@ def render_settings() -> None:
                     if verifier_ready
                     else "Local SciFact DeBERTa checkpoint unavailable",
                 ),
+                ("Confidence calibration", calibration_text),
                 (
                     "Query planning",
                     "Enabled · local deterministic planner"
@@ -152,9 +182,14 @@ def render_settings() -> None:
                 st.rerun()
         with action_cols[1]:
             if st.button("Clear session state", key="clear_session", use_container_width=True):
-                for key in list(st.session_state.keys()):
-                    del st.session_state[key]
+                clear_session_data(st.session_state)
                 st.rerun()
+        st.caption(
+            "Conversation history, uploaded PDF context, and search results are held "
+            "only in this browser session. Clearing session state removes them from "
+            "this session; the shared corpus index and local model remain read-only "
+            "process-level resources."
+        )
 
 
 if __name__ == "__main__":

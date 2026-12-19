@@ -74,6 +74,44 @@ index:
 7. Full-archive sync drops documents no longer present in the archive. Subset
    syncs (`--doc-ids` or `--limit`) preserve all unselected indexed documents.
 
+## Discovery and review queue
+
+`ingestion/discover_candidates.py` covers the discovery half of the pipeline:
+saved research topics are run against the configured scholarly providers
+(OpenAlex, Crossref, Europe PMC) and genuinely new records are appended to a
+local review queue.
+
+- Only bibliographic metadata and abstracts are requested. No publisher PDFs
+  are downloaded, no paywalls are bypassed, and queue records can never claim
+  full-text availability (`abstract` or `metadata_only` only).
+- Candidates are compared against the active index (DOI, provider IDs,
+  normalized title, document ID from `chunks.json`) and against the existing
+  queue. Duplicates are skipped, and re-running the same discovery is
+  idempotent; repeated matches only extend each candidate's
+  `matched_queries` list.
+- Provider failures are recorded in the run summary and never abort the run;
+  remaining providers still contribute results.
+- The queue is a plain JSON file (default
+  `artifacts/discovery/candidate_queue.json`, override with
+  `DISCOVERY_QUEUE_PATH` or `--queue-path`). Records start as `pending` and
+  move to `approved`/`rejected` only through an explicit review decision.
+- Even approved candidates remain **discovery records**: they are not indexed
+  and are not treated as full text. Full text can only enter the index through
+  the authorized archive sync path above.
+- `--dry-run` performs no writes at all.
+
+```powershell
+python -m ingestion.discover_candidates --query "solid state battery interfaces" --dry-run
+python -m ingestion.discover_candidates --queries-file topics.txt --limit 10
+python -m ingestion.discover_candidates --status
+python -m ingestion.discover_candidates --approve <candidate_id> --note "in scope"
+python -m ingestion.discover_candidates --reject <candidate_id>
+```
+
+Approval is a review decision only. To index an approved paper's full text,
+the paper must be present in the authorized archive and synchronized with
+`ingestion.sync_corpus`; the discovery queue deliberately does not fetch PDFs.
+
 ## Commands
 
 Dry run (no writes, no embeddings, works with the manifest fast path):
@@ -121,6 +159,11 @@ All commands accept `--pointer PATH` and `--versions-dir PATH` overrides plus
 Only variable names are documented here; no values or secrets are committed:
 
 - `ELSEVIER_ARCHIVE_PATH` — JSON article ZIP archive used as the sync source.
+- `DISCOVERY_QUEUE_PATH` — discovery review queue JSON path (default
+  `artifacts/discovery/candidate_queue.json`).
+- `EXTERNAL_SEARCH_PROVIDERS`, `EXTERNAL_SEARCH_TIMEOUT_SECONDS`,
+  `EXTERNAL_SEARCH_MAX_RETRIES`, `EXTERNAL_SEARCH_CACHE_TTL_SECONDS`,
+  `EXTERNAL_SEARCH_MAILTO` — shared provider settings used by discovery.
 - `FAISS_INDEX_PATH` — fallback/baseline index directory when no valid pointer
   exists.
 - `EMBEDDING_MODEL`, `EMBEDDING_DIMENSION` — Qwen3 embedding model/dimension

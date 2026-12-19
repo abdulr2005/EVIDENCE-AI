@@ -136,9 +136,10 @@ def render_claim_verification():
         "relevance to the claim. Clearly unrelated passages are excluded; ambiguous "
         "passages are marked insufficient evidence / needs review and are not sent to "
         "the classifier. Labels apply to each relevant passage, not to the scientific "
-        "literature as a whole. Displayed passage confidence is the model's softmax "
-        "score; it is not calibrated and does not establish scientific truth or "
-        "relevance certainty.",
+        "literature as a whole. Displayed passage confidence is a passage-level model "
+        "score: uncalibrated softmax by default, with optional calibrated confidence "
+        "shown only when explicitly enabled with a validated artifact. No score "
+        "establishes scientific truth or relevance certainty.",
         "info",
     )
     calibration_status = get_calibration_status()
