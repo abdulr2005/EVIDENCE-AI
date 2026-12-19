@@ -242,9 +242,22 @@ def render_pdf_uploader(key: str = "pdf_uploader") -> Optional[Any]:
 
 
 def render_pdf_preview(pdf_data: dict):
-    """Render PDF extraction preview."""
+    """Render PDF extraction preview with safe, escaped structured elements."""
     if not pdf_data:
         return
+
+    from app.services.pdf import (
+        format_pdf_processing_summary,
+        summarize_pdf_extraction,
+    )
+
+    summary = summarize_pdf_extraction(pdf_data)
+    has_processing_metadata = bool(pdf_data.get("extraction")) or bool(
+        summary["ocr_pages"]
+        or summary["table_count"]
+        or summary["equation_count"]
+        or summary["warnings"]
+    )
 
     col1, col2, col3 = st.columns(3)
     with col1:
@@ -253,6 +266,13 @@ def render_pdf_preview(pdf_data: dict):
         render_stat_item("Pages", format_page_count(pdf_data.get("page_count", 0)))
     with col3:
         render_stat_item("Characters", f"{len(pdf_data.get('full_text', '')):,}")
+
+    if has_processing_metadata:
+        st.caption(format_pdf_processing_summary(pdf_data))
+        if summary["warnings"]:
+            with st.expander("PDF processing notes", expanded=False):
+                for warning in summary["warnings"]:
+                    st.text(str(warning))
 
     render_divider()
     render_subsection_header("Document Pages")
@@ -263,9 +283,20 @@ def render_pdf_preview(pdf_data: dict):
         return
 
     for page in pages:
+        if not isinstance(page, dict):
+            continue
         page_num = page.get("page_number", 0)
-        text = page.get("text", "")
-        with st.expander(f"Page {page_num} ({len(text):,} characters)", expanded=False):
+        text = str(page.get("text", "") or "")
+        page_extraction = page.get("extraction")
+        ocr_marker = (
+            " · OCR"
+            if isinstance(page_extraction, dict) and page_extraction.get("ocr_used")
+            else ""
+        )
+        with st.expander(
+            f"Page {page_num} ({len(text):,} characters){ocr_marker}",
+            expanded=False,
+        ):
             if text.strip():
                 st.text_area(
                     f"Page {page_num} content",
@@ -277,6 +308,42 @@ def render_pdf_preview(pdf_data: dict):
                 )
             else:
                 st.caption("No text content on this page.")
+
+            page_tables = page.get("tables")
+            if isinstance(page_tables, list) and page_tables:
+                st.caption(f"Tables on this page: {len(page_tables)}")
+                for table_index, table in enumerate(page_tables, start=1):
+                    if not isinstance(table, dict):
+                        continue
+                    table_text = str(table.get("text") or "")
+                    if not table_text and isinstance(table.get("rows"), list):
+                        from ingestion.structured_chunks import render_table_markdown
+
+                        table_text = render_table_markdown(table["rows"])
+                    if not table_text:
+                        continue
+                    row_count = table.get("row_count")
+                    column_count = table.get("column_count")
+                    if isinstance(row_count, int) and isinstance(column_count, int):
+                        st.caption(
+                            f"Table {table_index} · {row_count} rows × "
+                            f"{column_count} columns"
+                        )
+                    else:
+                        st.caption(f"Table {table_index}")
+                    st.text(table_text)
+
+            page_equations = page.get("equations")
+            if isinstance(page_equations, list) and page_equations:
+                st.caption(
+                    f"Equations on this page (verbatim): {len(page_equations)}"
+                )
+                for equation in page_equations:
+                    if not isinstance(equation, dict):
+                        continue
+                    equation_text = str(equation.get("text") or "")
+                    if equation_text:
+                        st.text(equation_text)
 
 
 def format_page_count(count: int) -> str:

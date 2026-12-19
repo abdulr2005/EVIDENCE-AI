@@ -13,7 +13,6 @@ must obtain explicit consent before any of these calls are made.
 from __future__ import annotations
 
 import os
-import re
 from typing import Callable, Iterable, Optional
 
 from openai import OpenAI
@@ -23,6 +22,7 @@ from retrieval.retriever import search_chunks
 from retrieval.vector_store import build_faiss_index
 
 from app.services.config import get_llm_model, load_runtime_config
+from ingestion.structured_chunks import chunk_structured_pages
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -62,7 +62,10 @@ STRICT EVIDENCE RULES
    describe an uploaded-document passage as library evidence.
 5. If the supplied evidence is insufficient, say so plainly. A missing result is
    not evidence that something does not exist.
-6. Keep the answer focused and readable. Use short paragraphs or bullets.
+6. Tables and equations are supplied verbatim from the uploaded PDF. Preserve
+   table values and equation symbols exactly; never invent table entries or
+   rewrite a formula beyond what the excerpt states.
+7. Keep the answer focused and readable. Use short paragraphs or bullets.
 
 GAP ANALYSIS
 When the user asks about gaps, limitations, or missing evidence, separate the
@@ -86,59 +89,14 @@ def chunk_pages(
     max_chars: int = DOC_CHUNK_CHARS,
     overlap: int = DOC_CHUNK_OVERLAP,
 ) -> list[dict]:
-    """Split extracted pages into overlapping, page-labelled chunks.
+    """Split extracted pages into typed, page-labelled chunks.
 
-    Chunk boundaries prefer paragraph and sentence breaks so retrieved excerpts
-    remain readable. Page numbers come from the extractor and are never guessed.
+    Text chunks keep the historical overlapping page-window behavior and
+    identifiers. Extracted tables are kept as atomic Markdown chunks and
+    equations as verbatim typed chunks, all with page provenance. Page numbers
+    come from the extractor and are never guessed.
     """
-    if max_chars < 200:
-        raise ValueError("max_chars must be at least 200.")
-    if overlap < 0 or overlap >= max_chars:
-        raise ValueError("overlap must be non-negative and smaller than max_chars.")
-
-    chunks: list[dict] = []
-    for page in pages:
-        raw = str(page.get("text") or "")
-        page_number = page.get("page_number")
-        if not raw.strip() or page_number in (None, ""):
-            continue
-
-        text = re.sub(r"[ \t]+", " ", raw)
-        text = re.sub(r"\n{3,}", "\n\n", text).strip()
-        start = 0
-        chunk_index = 0
-        while start < len(text):
-            end = min(start + max_chars, len(text))
-            if end < len(text):
-                window = text[start:end]
-                candidates = [
-                    window.rfind("\n\n"),
-                    window.rfind(". "),
-                    window.rfind("? "),
-                    window.rfind("! "),
-                    window.rfind("; "),
-                ]
-                cut = max(candidates)
-                if cut >= int(max_chars * 0.55):
-                    end = start + cut + 1
-            piece = text[start:end].strip()
-            if piece:
-                chunks.append(
-                    {
-                        "chunk_id": f"doc-p{page_number}-c{chunk_index}",
-                        "page_number": int(page_number),
-                        "chunk_index": chunk_index,
-                        "text": piece,
-                        "source": "Uploaded Document",
-                        "section": "Uploaded PDF",
-                    }
-                )
-                chunk_index += 1
-            if end >= len(text):
-                break
-            next_start = end - overlap
-            start = max(next_start, start + 1)
-    return chunks
+    return chunk_structured_pages(pages, max_chars=max_chars, overlap=overlap)
 
 
 def is_gap_question(question: str) -> bool:
@@ -217,10 +175,13 @@ def build_context_block(doc_hits: list[dict], library_hits: list[dict]) -> str:
         parts = ["UPLOADED DOCUMENT EXCERPTS"]
         for hit in doc_hits:
             page = hit.get("page_number", "unknown")
-            parts.append(
-                f"[Uploaded Document | page {page}]\n"
-                f"{hit.get('text', '')}"
-            )
+            chunk_type = str(
+                hit.get("chunk_type") or hit.get("content_type") or "text"
+            ).lower()
+            label = f"[Uploaded Document | page {page}]"
+            if chunk_type in {"table", "equation"}:
+                label = f"[Uploaded Document | page {page} | {chunk_type.capitalize()}]"
+            parts.append(f"{label}\n{hit.get('text', '')}")
         sections.append("\n\n".join(parts))
 
     if library_hits:
@@ -483,7 +444,12 @@ def source_record(hit: dict, *, uploaded: bool) -> dict:
         }
     if uploaded:
         page = hit.get("page_number")
-        return {
+        chunk_type = str(
+            hit.get("chunk_type") or hit.get("content_type") or "text"
+        ).lower()
+        if chunk_type not in {"text", "table", "equation"}:
+            chunk_type = "text"
+        record = {
             "source": "Uploaded Document",
             "label": f"Uploaded document · p. {page}",
             "page_number": page,
@@ -500,7 +466,12 @@ def source_record(hit: dict, *, uploaded: bool) -> dict:
             "availability": "full_text",
             "provider": "uploaded_pdf",
             "source_type": "uploaded_pdf",
+            "chunk_type": chunk_type,
+            "content_type": chunk_type,
         }
+        if isinstance(hit.get("provenance"), dict):
+            record["provenance"] = dict(hit["provenance"])
+        return record
     title = hit.get("title") or "Untitled"
     year = hit.get("publication_year") or "Year not available"
     source_type = hit.get("source_type")

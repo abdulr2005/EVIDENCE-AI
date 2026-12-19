@@ -6,7 +6,7 @@ import streamlit as st
 
 from app.styles.theme import render_breadcrumb, render_divider, render_page_header, render_topbar
 from app.ui.components import render_pdf_preview, render_pdf_uploader
-from app.services.pdf import extract_uploaded_pdf
+from app.services.pdf import extract_uploaded_pdf, summarize_pdf_extraction
 from app.services.claim_extraction import extract_document_claims
 from ingestion.claim_extractor import (
     VALIDATION_ACCEPTED,
@@ -255,6 +255,21 @@ def render_review_research():
             st.markdown("**Document loaded**")
             st.write(data.get("file_name", "document"))
             st.write(f"{data.get('page_count', 0)} pages")
+            extraction_summary = summarize_pdf_extraction(data)
+            if extraction_summary["ocr_pages"]:
+                ocred = ", ".join(
+                    str(page) for page in extraction_summary["ocr_pages"]
+                )
+                st.caption(f"OCR used on page(s): {ocred}")
+            if extraction_summary["table_count"] or extraction_summary["equation_count"]:
+                st.caption(
+                    f"Detected {extraction_summary['table_count']} table(s) and "
+                    f"{extraction_summary['equation_count']} equation(s)"
+                )
+            if extraction_summary["warnings"]:
+                st.caption(
+                    f"PDF processing notes: {len(extraction_summary['warnings'])}"
+                )
         else:
             st.caption("No file processed yet.")
 
