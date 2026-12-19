@@ -16,6 +16,7 @@ from app.styles.theme import (
     render_section_header,
     render_topbar,
 )
+from ml.calibration import get_calibration_status
 from retrieval.retriever import summarize_retrieval_sources
 
 
@@ -44,10 +45,35 @@ def _render_prediction_group(title: str, label: str, results: list[dict]):
                 "(relevance could not be confirmed)"
             )
         else:
-            status_text = (
-                f"{label} · Passage confidence {float(result.get('confidence', 0.0)):.1%}"
-                " (uncalibrated softmax; not relevance or certainty)"
-            )
+            raw_confidence = float(result.get("confidence", 0.0))
+            calibrated_confidence = result.get("calibrated_confidence")
+            if isinstance(calibrated_confidence, (int, float)) and not isinstance(
+                calibrated_confidence, bool
+            ):
+                calibration_meta = result.get("calibration")
+                temperature = (
+                    calibration_meta.get("temperature")
+                    if isinstance(calibration_meta, dict)
+                    else None
+                )
+                status_text = (
+                    f"{label} · Raw softmax {raw_confidence:.1%} · "
+                    f"Calibrated confidence {float(calibrated_confidence):.1%}"
+                )
+                if isinstance(temperature, (int, float)) and not isinstance(
+                    temperature, bool
+                ):
+                    status_text += (
+                        f" (temperature scaling T={float(temperature):.2f}; "
+                        "not relevance or certainty)"
+                    )
+                else:
+                    status_text += " (calibrated; not relevance or certainty)"
+            else:
+                status_text = (
+                    f"{label} · Passage confidence {raw_confidence:.1%}"
+                    " (uncalibrated softmax; not relevance or certainty)"
+                )
         st.markdown(
             f'<span class="verification-status {status_class}">{label}</span>'
             f'<span class="verification-confidence">{html.escape(status_text)}</span>',
@@ -115,6 +141,28 @@ def render_claim_verification():
         "relevance certainty.",
         "info",
     )
+    calibration_status = get_calibration_status()
+    if calibration_status.get("enabled"):
+        if calibration_status.get("available"):
+            temperature = calibration_status.get("temperature")
+            temperature_text = (
+                f", T={float(temperature):.2f}"
+                if isinstance(temperature, (int, float))
+                and not isinstance(temperature, bool)
+                else ""
+            )
+            st.caption(
+                "Calibration active: temperature scaling"
+                f"{temperature_text}. Raw softmax scores are retained alongside "
+                "calibrated confidence; calibration does not establish scientific "
+                "truth or relevance certainty."
+            )
+        else:
+            st.caption(
+                "Calibration was requested but is unavailable ("
+                f"{calibration_status.get('reason', 'unknown')}). "
+                "Showing uncalibrated softmax scores only."
+            )
 
     render_section_header("Claim")
     with st.container(key="claim_input_panel"):

@@ -41,7 +41,7 @@ def _empty_result(message: str = INSUFFICIENT_EMPTY_MESSAGE) -> dict:
     }
 
 
-def _validated_prediction(prediction) -> tuple[str, float, dict]:
+def _validated_prediction(prediction) -> dict:
     if not isinstance(prediction, dict):
         raise ValueError("Verifier returned an invalid prediction.")
     label = prediction.get("label")
@@ -56,7 +56,74 @@ def _validated_prediction(prediction) -> tuple[str, float, dict]:
     probabilities = prediction.get("probabilities", {})
     if not isinstance(probabilities, dict):
         probabilities = {}
-    return label, confidence, probabilities
+    validated = {
+        "label": label,
+        "confidence": confidence,
+        "probabilities": probabilities,
+    }
+
+    has_calibrated_confidence = "calibrated_confidence" in prediction
+    has_calibrated_probabilities = "calibrated_probabilities" in prediction
+    if has_calibrated_confidence or has_calibrated_probabilities:
+        calibrated_confidence = prediction.get("calibrated_confidence")
+        if isinstance(calibrated_confidence, bool) or not isinstance(
+            calibrated_confidence, (int, float)
+        ):
+            raise ValueError("Calibrated confidence must be numeric.")
+        calibrated_confidence = float(calibrated_confidence)
+        if not math.isfinite(calibrated_confidence) or not 0 <= calibrated_confidence <= 1:
+            raise ValueError("Calibrated confidence must be between 0 and 1.")
+        calibrated_probabilities = prediction.get("calibrated_probabilities", {})
+        if not isinstance(calibrated_probabilities, dict):
+            raise ValueError("Calibrated probabilities must be a mapping.")
+        cleaned_probabilities: dict[str, float] = {}
+        for key, value in calibrated_probabilities.items():
+            if key not in VALID_LABELS:
+                raise ValueError(
+                    f"Calibrated probabilities returned an invalid label: {key}"
+                )
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError("Calibrated probabilities must be numeric.")
+            numeric = float(value)
+            if not math.isfinite(numeric) or not 0 <= numeric <= 1:
+                raise ValueError(
+                    "Calibrated probabilities must be between 0 and 1."
+                )
+            cleaned_probabilities[key] = numeric
+        calibrated_label = prediction.get("calibrated_label", label)
+        if calibrated_label not in VALID_LABELS:
+            raise ValueError(
+                f"Calibrated label is invalid: {calibrated_label}"
+            )
+        validated.update(
+            {
+                "calibrated_label": calibrated_label,
+                "calibrated_confidence": calibrated_confidence,
+                "calibrated_probabilities": cleaned_probabilities,
+            }
+        )
+        metadata = prediction.get("calibration")
+        if isinstance(metadata, dict):
+            cleaned_metadata: dict = {}
+            method = metadata.get("method")
+            if isinstance(method, str) and method:
+                cleaned_metadata["method"] = method
+            temperature = metadata.get("temperature")
+            if (
+                not isinstance(temperature, bool)
+                and isinstance(temperature, (int, float))
+                and math.isfinite(float(temperature))
+                and float(temperature) > 0
+            ):
+                cleaned_metadata["temperature"] = float(temperature)
+            schema_version = metadata.get("schema_version")
+            if isinstance(schema_version, int) and not isinstance(
+                schema_version, bool
+            ):
+                cleaned_metadata["schema_version"] = schema_version
+            if cleaned_metadata:
+                validated["calibration"] = cleaned_metadata
+    return validated
 
 
 def classify_evidence(
@@ -140,17 +207,15 @@ def classify_evidence(
             groups["NEI"].append(result)
             continue
 
-        label, confidence, probabilities = _validated_prediction(predictions.get(index))
+        validated = _validated_prediction(predictions.get(index))
         result = {
             **item,
-            "label": label,
-            "confidence": confidence,
-            "probabilities": probabilities,
+            **validated,
             "verification_status": "classified",
             "label_source": "deberta",
         }
         classified.append(result)
-        groups[label].append(result)
+        groups[result["label"]].append(result)
 
     relevant_count = len(relevant_indices)
     if relevant_count == 0:
