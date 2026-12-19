@@ -35,6 +35,13 @@ def render_settings() -> None:
     config = get_agent_config()
     api_configured = bool(config.get("api_key_configured"))
 
+    active_version = config.get("index_version")
+    if active_version:
+        index_activation = f"Pointer-managed version {active_version}"
+    elif config.get("index_source") == "pointer":
+        index_activation = "Pointer-managed index"
+    else:
+        index_activation = "Configured FAISS_INDEX_PATH (no active version pointer)"
     with st.container(border=True):
         st.subheader("Runtime configuration")
         _metadata_rows(
@@ -42,6 +49,7 @@ def render_settings() -> None:
                 ("Embedding model", MODEL_NAME),
                 ("Generation model", config.get("llm_model", "Not configured")),
                 ("FAISS index path", config.get("index_path", "Not configured")),
+                ("Index activation", index_activation),
                 ("Retrieval top-k", str(config.get("retrieval_top_k", "Not configured"))),
                 ("OpenRouter API key", "Configured" if api_configured else "Not configured"),
             ]

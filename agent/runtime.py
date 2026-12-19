@@ -60,15 +60,12 @@ def create_agent(
     if not model:
         raise ValueError("LLM model is not configured.")
 
-    index_path = Path(
-        os.getenv(
-            "FAISS_INDEX_PATH",
-            "artifacts/faiss_qwen_5000"
-        )
-    )
+    from ingestion.index_versioning import resolve_active_index_path
 
-    if not index_path.is_absolute():
-        index_path = project_root / index_path
+    configured_index = os.getenv("FAISS_INDEX_PATH", "artifacts/faiss_qwen_5000")
+    index_path = resolve_active_index_path(
+        configured_index, project_root=project_root
+    )
 
     embedding_client = initialize_embedding_client()
 

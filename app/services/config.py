@@ -28,10 +28,30 @@ def is_api_configured() -> bool:
     return bool(os.getenv("OPENROUTER_API_KEY"))
 
 
-def get_index_path() -> str:
-    """Return the configured FAISS index path."""
+def get_index_info() -> dict:
+    """Resolve the active FAISS index, honoring a validated version pointer."""
     load_runtime_config()
-    return os.getenv("FAISS_INDEX_PATH", "artifacts/faiss_qwen_5000")
+    configured = os.getenv("FAISS_INDEX_PATH", "artifacts/faiss_qwen_5000")
+    from ingestion.index_versioning import resolve_active_index_info
+
+    try:
+        return resolve_active_index_info(configured, project_root=_PROJECT_ROOT)
+    except Exception:
+        resolved = Path(configured)
+        if not resolved.is_absolute():
+            resolved = _PROJECT_ROOT / resolved
+        return {
+            "path": str(resolved),
+            "source": "configured",
+            "version_id": None,
+            "configured_path": str(resolved),
+            "fallback_reason": "pointer resolution failed",
+        }
+
+
+def get_index_path() -> str:
+    """Return the active FAISS index path."""
+    return str(get_index_info()["path"])
 
 
 def get_llm_model() -> str:

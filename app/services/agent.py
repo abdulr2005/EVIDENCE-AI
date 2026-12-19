@@ -7,7 +7,7 @@ import streamlit as st
 from agent.runtime import create_agent
 from agent.state import AgentState
 from app.services.config import (
-    get_index_path,
+    get_index_info,
     get_llm_model,
     get_retrieval_top_k,
     is_api_configured,
@@ -154,10 +154,16 @@ def get_agent_config() -> dict:
             "provider_labels": [],
             "max_results": 5,
         }
+    try:
+        index_info = get_index_info()
+    except Exception:
+        index_info = {"path": "Not configured", "source": "configured", "version_id": None}
     return {
         "embedding_model": "qwen/qwen3-embedding-8b",
         "llm_model": get_llm_model(),
-        "index_path": get_index_path(),
+        "index_path": index_info.get("path", "Not configured"),
+        "index_source": index_info.get("source", "configured"),
+        "index_version": index_info.get("version_id"),
         "retrieval_top_k": get_retrieval_top_k(),
         "api_key_configured": is_api_configured(),
         "query_planning_enabled": is_query_planning_enabled(),
