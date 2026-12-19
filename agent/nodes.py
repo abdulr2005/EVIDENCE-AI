@@ -460,6 +460,10 @@ def _collect_sources(evidence_items: list[dict]) -> list[dict]:
             ),
             "provider_ids": item.get("provider_ids") or {},
             "retrieved_at": item.get("retrieved_at"),
+            "label": item.get("label"),
+            "confidence": item.get("confidence"),
+            "verification_status": item.get("verification_status"),
+            "relevance_status": item.get("relevance_status"),
         }
         sources.append(record)
     return sources
@@ -476,6 +480,50 @@ def _delta_text(chunk) -> str:
     else:
         content = getattr(delta, "content", None)
     return content if isinstance(content, str) else ""
+
+
+_STRUCTURED_JSON_INSTRUCTION = (
+    "\n\nOutput format: respond with a single JSON object and nothing else, shaped as "
+    '{"schema_version": "1.0", "language": "en|ar|mixed", "blocks": [...], "sources": []}. '
+    "Allowed block types: summary {text}; heading {level, text}; paragraph {text}; "
+    "list {ordered, items}; table {columns, rows}; code {language, code}; math {latex}; "
+    "callout {tone: note|info|warning|success, text}. "
+    "Do not wrap the JSON in prose or code fences. If you cannot produce valid JSON, "
+    "answer in plain Markdown instead."
+)
+
+
+def _generation_max_tokens() -> int:
+    """Bounded completion budget so reasoning models still emit visible content."""
+    import os
+
+    try:
+        value = int(os.getenv("GENERATION_MAX_TOKENS", "4000"))
+    except (TypeError, ValueError):
+        value = 4000
+    return min(max(value, 64), 8000)
+
+
+def _generation_temperature() -> float:
+    import os
+
+    try:
+        value = float(os.getenv("GENERATION_TEMPERATURE", "0.2"))
+    except (TypeError, ValueError):
+        value = 0.2
+    return min(max(value, 0.0), 2.0)
+
+
+def _completion_is_empty(response: object) -> bool:
+    """True when a completion carries no visible content (reasoning-only)."""
+    try:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            return True
+        content = getattr(choices[0].message, "content", None)
+        return not str(content or "").strip()
+    except Exception:
+        return True
 
 
 def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
@@ -527,9 +575,14 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
     else:
         context_items = evidence_items
 
+    # Build the same deduplicated, ordered source list that the answer will
+    # cite, so prompt labels [S1]..[Sn] map 1:1 to the displayed source cards.
+    source_records = _collect_sources(context_items)
+
     evidence_context = []
     has_external = False
-    for item in context_items:
+    for index, item in enumerate(source_records, start=1):
+        source_label = f"S{index}"
         if item.get("origin") == "external_provider":
             has_external = True
             metadata_lines = []
@@ -547,12 +600,11 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                 metadata_lines.append(f"DOI: {item.get('doi')}")
             provider = item.get("provider") or "external provider"
             external_excerpt = (
-                item.get("text")
-                or item.get("excerpt")
+                item.get("excerpt")
                 or "(metadata only; no abstract supplied)"
             )
             evidence_context.append(
-                "Source type: external scholarly metadata/abstract "
+                f"Source {source_label} — Source type: external scholarly metadata/abstract "
                 "(not in local corpus; not claim-verified)\n"
                 f"Document ID: {item.get('doc_id', 'not available')}\n"
                 f"Title: {item.get('title', 'not available')}\n"
@@ -571,13 +623,14 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             else ""
         )
         evidence_context.append(
+            f"Source {source_label}\n"
             f"Document ID: {item.get('doc_id', 'not available')}\n"
             f"Title: {item.get('title', 'not available')}\n"
             f"Section: {item.get('section', 'not available')}\n"
             f"Page: {item.get('page_number') or 'not available'}\n"
             f"Chunk ID: {item.get('chunk_id', 'not available')}\n"
             f"Classification: {item.get('label') or 'not run'}{review_note}\n"
-            f"Evidence excerpt:\n{item.get('text', '')}"
+            f"Evidence excerpt:\n{item.get('excerpt', '')}"
         )
 
     user_prompt = (
@@ -586,12 +639,19 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
         "Retrieved evidence:\n"
         + "\n\n---\n\n".join(evidence_context)
         + "\n\nWrite a concise structured research summary using only these passages. "
-        "Distinguish source facts from your synthesis. Discuss disagreement or "
-        "limitations only when supported. Describe gaps only as gaps in this "
-        "retrieved corpus, never as globally established. Cite document IDs and "
-        "do not invent page numbers or references. Treat multiple passages from "
-        "one document as within-paper evidence, not independent replications."
+        "Start with a 1-3 sentence summary paragraph, then organize the detail with "
+        "short Markdown headings (##). Use a Markdown table only for real comparisons "
+        "or numeric data, fenced code blocks for code, and LaTeX between $$ for "
+        "equations. Cite sources inline using their labels, e.g. [S1], [S2], and "
+        "never invent labels that are not listed above. Distinguish source facts from "
+        "your synthesis. Discuss disagreement or limitations only when supported. "
+        "Describe gaps only as gaps in this retrieved corpus, never as globally "
+        "established. Do not invent page numbers or references. Treat multiple "
+        "passages from one document as within-paper evidence, not independent "
+        "replications."
     )
+    if state.get("structured_output"):
+        user_prompt += _STRUCTURED_JSON_INSTRUCTION
     if has_external:
         user_prompt += (
             " External records are metadata or abstracts supplied by external "
@@ -642,53 +702,100 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
         }
     )
 
+    from app.services.generation_errors import (
+        complete_with_bounded_retries,
+        format_generation_error,
+        stream_text_with_bounded_retries,
+    )
+
+    max_tokens = _generation_max_tokens()
+    temperature = _generation_temperature()
     report = ""
     if state.get("stream_generation"):
         writer = _stream_writer()
-        try:
-            response = llm_client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=0.2,
-                stream=True,
-            )
-            chunks = []
-            for chunk in response:
-                text = _delta_text(chunk)
-                if text:
-                    chunks.append(text)
-                    if writer is not None:
-                        writer({"type": "token", "text": text})
-            report = "".join(chunks)
-        except Exception as exc:
+        chunks: list[str] = []
+
+        def _on_retry(exc, delay, attempt):
             _emit_stream_event(
                 {
-                    "type": "error",
+                    "type": "status",
                     "stage": "generate",
-                    "message": f"Answer generation failed: {exc}",
+                    "message": (
+                        "Transient generation error; retrying in "
+                        f"{delay:.0f}s (retry {attempt})."
+                    ),
                 }
             )
-            return {"final_report": f"Answer generation failed: {exc}", "sources": []}
+
+        try:
+            for text in stream_text_with_bounded_retries(
+                lambda: llm_client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    stream=True,
+                ),
+                _delta_text,
+                on_retry=_on_retry,
+                retry_on_empty=True,
+            ):
+                chunks.append(text)
+                if writer is not None:
+                    writer({"type": "token", "text": text})
+            report = "".join(chunks)
+        except Exception as exc:
+            message = format_generation_error(exc, model=model)
+            partial = "".join(chunks).strip()
+            if partial:
+                _emit_stream_event(
+                    {
+                        "type": "status",
+                        "stage": "generate",
+                        "message": message,
+                        "level": "warning",
+                    }
+                )
+                return {
+                    "final_report": partial
+                    + f"\n\n_(Generation was interrupted: {message})_",
+                    "sources": source_records,
+                }
+            _emit_stream_event(
+                {"type": "error", "stage": "generate", "message": message}
+            )
+            return {"final_report": message, "sources": []}
     else:
         try:
-            response = llm_client.chat.completions.create(
-                model=model,
-                messages=messages,
-                temperature=0.2,
+            response = complete_with_bounded_retries(
+                lambda: llm_client.chat.completions.create(
+                    model=model,
+                    messages=messages,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                ),
+                retry_on_empty=True,
+                is_empty=_completion_is_empty,
             )
-            report = response.choices[0].message.content
+            choices = getattr(response, "choices", None) or []
+            report = choices[0].message.content if choices else ""
         except Exception as exc:
-            return {"final_report": f"Answer generation failed: {exc}", "sources": []}
+            message = format_generation_error(exc, model=model)
+            _emit_stream_event(
+                {"type": "error", "stage": "generate", "message": message}
+            )
+            return {"final_report": message, "sources": []}
 
     if not report or not report.strip():
-        _emit_stream_event(
-            {
-                "type": "error",
-                "stage": "generate",
-                "message": "The model returned an empty answer.",
-            }
+        message = (
+            "The model returned an empty answer. The selected model may have spent "
+            "its token budget on internal reasoning; retry, raise GENERATION_MAX_TOKENS, "
+            "or switch OPENROUTER_MODEL (for example to the free router 'openrouter/free')."
         )
-        return {"final_report": "The model returned an empty answer.", "sources": []}
+        _emit_stream_event(
+            {"type": "error", "stage": "generate", "message": message}
+        )
+        return {"final_report": message, "sources": []}
 
     if state.get("intent") == "claim_verification" and not state.get("classified_evidence"):
         report = (
@@ -698,5 +805,5 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
 
     return {
         "final_report": report.strip(),
-        "sources": _collect_sources(context_items),
+        "sources": source_records,
     }

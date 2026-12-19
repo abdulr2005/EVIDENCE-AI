@@ -82,3 +82,8 @@ def is_query_planning_enabled() -> bool:
 def is_external_search_enabled() -> bool:
     """Return whether external scholarly search is enabled (default off)."""
     return _env_flag("EXTERNAL_SEARCH_ENABLED", False)
+
+
+def is_structured_output_enabled() -> bool:
+    """Return whether prompt-based structured JSON output is requested (default off)."""
+    return _env_flag("STRUCTURED_OUTPUT_ENABLED", False)

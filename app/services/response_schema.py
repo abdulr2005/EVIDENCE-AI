@@ -801,6 +801,25 @@ def _parse_markdown_blocks(text: str) -> list[Any]:
     return blocks
 
 
+def _promote_leading_summary(blocks: list[Any]) -> list[Any]:
+    """Mark the leading paragraph of a headed answer as the summary block.
+
+    Only applies when the answer continues with real headings, so short plain
+    answers are never mislabeled. Never raises for malformed blocks.
+    """
+    if len(blocks) < 2 or not isinstance(blocks[0], ParagraphBlock):
+        return blocks
+    if not any(isinstance(block, HeadingBlock) for block in blocks[1:]):
+        return blocks
+    text = str(getattr(blocks[0], "text", "") or "")
+    if not text.strip():
+        return blocks
+    try:
+        return [SummaryBlock(text=text), *blocks[1:]]
+    except Exception:
+        return blocks
+
+
 def _parse_structured_json(payload: Any, raw_text: str) -> Optional[StructuredResponse]:
     """Validate a provider-returned structured dict; None when invalid."""
     if isinstance(payload, str):
@@ -946,6 +965,7 @@ def build_structured_response(
     blocks = _parse_markdown_blocks(cleaned)
     if not blocks:
         blocks = [ParagraphBlock(text=cleaned or "No content was returned.")]
+    blocks = _promote_leading_summary(blocks)
 
     detected = language if language in {"en", "ar", "mixed"} else detect_language(
         " ".join(getattr(block, "text", "") for block in blocks)

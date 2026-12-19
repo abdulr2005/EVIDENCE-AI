@@ -59,10 +59,16 @@ def run_research_query(
     intent: str = "research",
     history: Optional[list[dict]] = None,
     use_external_search: bool = False,
+    structured_output: Optional[bool] = None,
 ) -> dict:
     """Run a research query through the agent workflow."""
     if not research_question or not research_question.strip():
         raise ValueError("Research question cannot be empty")
+
+    if structured_output is None:
+        from app.services.config import is_structured_output_enabled
+
+        structured_output = is_structured_output_enabled()
 
     initial_state: AgentState = {
         "research_question": research_question.strip(),
@@ -72,6 +78,8 @@ def run_research_query(
     }
     if use_external_search:
         initial_state["use_external_search"] = True
+    if structured_output:
+        initial_state["structured_output"] = True
 
     try:
         return agent.invoke(initial_state)
@@ -86,6 +94,7 @@ def run_research_query_stream(
     intent: str = "research",
     history: Optional[list[dict]] = None,
     use_external_search: bool = False,
+    structured_output: Optional[bool] = None,
 ):
     """Stream a research query through the LangGraph workflow.
 
@@ -99,6 +108,11 @@ def run_research_query_stream(
     if not research_question or not research_question.strip():
         raise ValueError("Research question cannot be empty")
 
+    if structured_output is None:
+        from app.services.config import is_structured_output_enabled
+
+        structured_output = is_structured_output_enabled()
+
     initial_state: AgentState = {
         "research_question": research_question.strip(),
         "intent": intent,
@@ -108,6 +122,8 @@ def run_research_query_stream(
     }
     if use_external_search:
         initial_state["use_external_search"] = True
+    if structured_output:
+        initial_state["structured_output"] = True
 
     def _events():
         accumulated: dict = {}

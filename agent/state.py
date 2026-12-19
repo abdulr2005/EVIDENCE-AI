@@ -49,6 +49,7 @@ class AgentState(TypedDict, total=False):
     search_queries: list[str]
     query_plan: dict
     use_external_search: bool
+    structured_output: bool
 
     retrieved_evidence: list[EvidenceItem]
     external_evidence: list[EvidenceItem]

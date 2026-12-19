@@ -294,6 +294,32 @@ def _chunk_delta_text(chunk) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _generation_params() -> dict:
+    """Shared bounded generation parameters (configurable, never hard-coded model IDs)."""
+    try:
+        max_tokens = int(os.getenv("GENERATION_MAX_TOKENS", "2000"))
+    except (TypeError, ValueError):
+        max_tokens = 2000
+    max_tokens = min(max(max_tokens, 64), 8000)
+    try:
+        temperature = float(os.getenv("GENERATION_TEMPERATURE", "0.2"))
+    except (TypeError, ValueError):
+        temperature = 0.2
+    temperature = min(max(temperature, 0.0), 2.0)
+    return {"temperature": temperature, "max_tokens": max_tokens}
+
+
+def _response_is_empty(response: object) -> bool:
+    try:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            return True
+        content = getattr(choices[0].message, "content", None)
+        return not str(content or "").strip()
+    except Exception:
+        return True
+
+
 def generate_answer(
     question: str,
     doc_hits: list[dict],
@@ -330,20 +356,33 @@ def generate_answer(
     )
 
     client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    from app.services.generation_errors import (
+        complete_with_bounded_retries,
+        format_generation_error,
+    )
+
+    params = _generation_params()
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.2,
-            max_tokens=1200,
+        response = complete_with_bounded_retries(
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=messages,
+                stream=False,
+                **params,
+            ),
+            retry_on_empty=True,
+            is_empty=_response_is_empty,
         )
     except Exception as exc:
-        raise RuntimeError(f"Answer generation failed: {exc}") from exc
+        raise RuntimeError(format_generation_error(exc, model=model)) from exc
     if not response.choices:
         raise RuntimeError("The model returned no choices.")
     content = (response.choices[0].message.content or "").strip()
     if not content:
-        raise RuntimeError("The model returned an empty response.")
+        raise RuntimeError(
+            "The model returned an empty response. It may have spent its token "
+            "budget on internal reasoning; retry or switch OPENROUTER_MODEL."
+        )
     return content
 
 
@@ -381,24 +420,33 @@ def generate_answer_stream(
     )
 
     client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    from app.services.generation_errors import (
+        format_generation_error,
+        stream_text_with_bounded_retries,
+    )
+
+    params = _generation_params()
+    yielded = False
     try:
-        stream = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.2,
-            max_tokens=1200,
-            stream=True,
-        )
-        yielded = False
-        for chunk in stream:
-            text = _chunk_delta_text(chunk)
-            if text:
-                yielded = True
-                yield text
+        for text in stream_text_with_bounded_retries(
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=messages,
+                stream=True,
+                **params,
+            ),
+            _chunk_delta_text,
+            retry_on_empty=True,
+        ):
+            yielded = True
+            yield text
     except Exception as exc:
-        raise RuntimeError(f"Answer generation failed: {exc}") from exc
+        raise RuntimeError(format_generation_error(exc, model=model)) from exc
     if not yielded:
-        raise RuntimeError("The model returned an empty response.")
+        raise RuntimeError(
+            "The model returned an empty response. It may have spent its token "
+            "budget on internal reasoning; retry or switch OPENROUTER_MODEL."
+        )
 
 
 def source_record(hit: dict, *, uploaded: bool) -> dict:
