@@ -58,6 +58,7 @@ def run_research_query(
     *,
     intent: str = "research",
     history: Optional[list[dict]] = None,
+    use_external_search: bool = False,
 ) -> dict:
     """Run a research query through the agent workflow."""
     if not research_question or not research_question.strip():
@@ -69,6 +70,8 @@ def run_research_query(
         "analysis_type": _analysis_type(research_question),
         "conversation_history": (history or [])[-6:],
     }
+    if use_external_search:
+        initial_state["use_external_search"] = True
 
     try:
         return agent.invoke(initial_state)
@@ -82,6 +85,7 @@ def run_research_query_stream(
     *,
     intent: str = "research",
     history: Optional[list[dict]] = None,
+    use_external_search: bool = False,
 ):
     """Stream a research query through the LangGraph workflow.
 
@@ -102,6 +106,8 @@ def run_research_query_stream(
         "conversation_history": (history or [])[-6:],
         "stream_generation": True,
     }
+    if use_external_search:
+        initial_state["use_external_search"] = True
 
     def _events():
         accumulated: dict = {}
@@ -136,10 +142,24 @@ def run_research_query_stream(
 def get_agent_config() -> dict:
     """Get current agent configuration for display in settings."""
     load_runtime_config()
+    from app.services.config import is_query_planning_enabled
+    from app.services.scholarly_search import external_search_status
+
+    try:
+        external = external_search_status()
+    except Exception:
+        external = {
+            "enabled": False,
+            "providers": [],
+            "provider_labels": [],
+            "max_results": 5,
+        }
     return {
         "embedding_model": "qwen/qwen3-embedding-8b",
         "llm_model": get_llm_model(),
         "index_path": get_index_path(),
         "retrieval_top_k": get_retrieval_top_k(),
         "api_key_configured": is_api_configured(),
+        "query_planning_enabled": is_query_planning_enabled(),
+        "external_search": external,
     }

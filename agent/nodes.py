@@ -67,6 +67,214 @@ def retrieve_node(
     return {"retrieved_evidence": evidence}
 
 
+def plan_node(state: AgentState, *, plan_fn) -> dict:
+    """Build a bounded search plan from the research question."""
+    question = state.get("research_question") or state.get("claim")
+    if not question:
+        return {"query_plan": {}, "search_queries": []}
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "plan",
+            "message": "Planning search queries for local and external retrieval...",
+        }
+    )
+    try:
+        try:
+            raw_plan = plan_fn(question, history=state.get("conversation_history") or [])
+        except TypeError:
+            raw_plan = plan_fn(question)
+    except Exception as exc:
+        errors = list(state.get("errors") or [])
+        errors.append(f"Query planning failed: {exc}")
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "plan",
+                "message": "Query planning failed; using the original question.",
+                "level": "warning",
+            }
+        )
+        return {
+            "query_plan": {},
+            "search_queries": [str(question)],
+            "errors": errors,
+        }
+
+    if hasattr(raw_plan, "to_dict"):
+        try:
+            plan_dict = dict(raw_plan.to_dict())
+        except Exception:
+            plan_dict = None
+    elif isinstance(raw_plan, dict):
+        plan_dict = dict(raw_plan)
+    else:
+        plan_dict = None
+    if plan_dict is None:
+        plan_dict = {}
+    raw_queries = plan_dict.get("search_queries")
+    queries: list[str] = []
+    if isinstance(raw_queries, (list, tuple)):
+        for candidate in raw_queries:
+            text = " ".join(str(candidate or "").split())
+            if text and text not in queries:
+                queries.append(text)
+            if len(queries) >= 3:
+                break
+    if not queries:
+        normalized = " ".join(str(plan_dict.get("normalized_query") or "").split())
+        queries = [normalized or str(question)]
+        plan_dict["search_queries"] = list(queries)
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "plan",
+            "message": f"Prepared {len(queries)} search "
+            + ("query." if len(queries) == 1 else "queries."),
+        }
+    )
+    return {"query_plan": plan_dict, "search_queries": queries}
+
+
+def _external_source_to_evidence(source: dict) -> dict:
+    year = source.get("publication_year") or source.get("year")
+    text = source.get("excerpt") or source.get("text") or source.get("abstract") or ""
+    provider = source.get("provider") or "external"
+    providers = source.get("providers")
+    if not isinstance(providers, list) or not providers:
+        providers = [provider]
+    availability = source.get("availability")
+    if availability not in {"metadata_only", "abstract", "full_text"}:
+        availability = "abstract" if text else "metadata_only"
+    elif availability == "full_text":
+        # External adapters return metadata/abstracts only, never verified PDFs.
+        availability = "abstract" if text else "metadata_only"
+    return {
+        "doc_id": source.get("doc_id"),
+        "chunk_id": source.get("chunk_id"),
+        "title": source.get("title") or "Untitled",
+        "authors": source.get("authors") or [],
+        "venue": source.get("venue"),
+        "journal": source.get("venue"),
+        "doi": source.get("doi"),
+        "publication_year": year,
+        "url": source.get("url"),
+        "section": source.get("section")
+        or ("External abstract" if text else "External metadata"),
+        "page_number": None,
+        "text": str(text or ""),
+        "excerpt": str(text or ""),
+        "similarity_score": None,
+        "label": None,
+        "origin": "external_provider",
+        "availability": availability,
+        "provider": provider,
+        "providers": providers,
+        "provider_ids": source.get("provider_ids") or {},
+        "retrieved_at": source.get("retrieved_at"),
+        "source_type": source.get("source_type"),
+    }
+
+
+def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
+    """Run optional external scholarly search with safe fallback on errors."""
+    empty = {
+        "external_evidence": [],
+        "external_sources": [],
+        "external_errors": [],
+    }
+    question = state.get("research_question") or state.get("claim")
+    if not question:
+        empty["external_errors"] = ["Research question is missing."]
+        return empty
+    if not state.get("use_external_search"):
+        return empty
+
+    _emit_stream_event(
+        {
+            "type": "status",
+            "stage": "external_search",
+            "message": "Searching external scholarly metadata providers...",
+        }
+    )
+    try:
+        plan = state.get("query_plan") or None
+        try:
+            result = search_fn(question, plan=plan)
+        except TypeError:
+            result = search_fn(question)
+    except Exception as exc:
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "external_search",
+                "message": "External scholarly search was unavailable; continuing with local evidence.",
+                "level": "warning",
+            }
+        )
+        empty["external_errors"] = [f"External search failed: {exc}"]
+        return empty
+
+    if not isinstance(result, dict):
+        empty["external_errors"] = ["External search returned an unexpected result."]
+        return empty
+    if result.get("enabled") is False:
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "external_search",
+                "message": "External scholarly search is disabled; continuing with local evidence.",
+                "level": "warning",
+            }
+        )
+        return empty
+
+    sources = [item for item in (result.get("sources") or []) if isinstance(item, dict)]
+    errors = [
+        str(item)
+        for item in (result.get("errors") or [])
+        if str(item or "").strip()
+    ]
+    evidence = [_external_source_to_evidence(item) for item in sources]
+    if errors:
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "external_search",
+                "message": (
+                    "Some external providers were unavailable"
+                    + (f" ({len(errors)} issue{'s' if len(errors) != 1 else ''})" if len(errors) > 1 else "")
+                    + "; continuing with available evidence."
+                ),
+                "level": "warning",
+            }
+        )
+    if evidence:
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "external_search",
+                "message": (
+                    f"Retrieved {len(evidence)} external metadata/abstract "
+                    f"record{'s' if len(evidence) != 1 else ''}."
+                ),
+            }
+        )
+    else:
+        _emit_stream_event(
+            {
+                "type": "status",
+                "stage": "external_search",
+                "message": "No external records matched; continuing with local evidence.",
+            }
+        )
+    return {
+        "external_evidence": evidence,
+        "external_sources": sources,
+        "external_errors": errors,
+    }
+
+
 def _validated_prediction(prediction) -> tuple[str, float]:
     if not isinstance(prediction, dict):
         raise ValueError("ML verifier must return a mapping.")
@@ -207,27 +415,53 @@ def _collect_sources(evidence_items: list[dict]) -> list[dict]:
     sources = []
     seen_chunks = set()
     for item in evidence_items:
+        origin = item.get("origin") or "local_library"
+        if origin not in {"local_library", "uploaded_document", "external_provider"}:
+            origin = "local_library"
         key = item.get("chunk_id") or (item.get("doc_id"), item.get("section"), item.get("text"))
         if key in seen_chunks:
             continue
         seen_chunks.add(key)
-        sources.append({
+        availability = item.get("availability")
+        if availability not in {"metadata_only", "abstract", "full_text"}:
+            if origin == "external_provider":
+                availability = (
+                    "abstract"
+                    if (item.get("text") or item.get("excerpt"))
+                    else "metadata_only"
+                )
+            else:
+                availability = (
+                    "abstract" if item.get("source_type") == "abstract" else "full_text"
+                )
+        year = item.get("publication_year") or item.get("year")
+        excerpt = item.get("text") or item.get("excerpt") or item.get("abstract") or ""
+        if origin == "external_provider" and availability == "full_text":
+            availability = "abstract" if excerpt.strip() else "metadata_only"
+        record = {
             "doc_id": item.get("doc_id"),
             "title": item.get("title", ""),
             "authors": item.get("authors") or [],
             "venue": item.get("venue") or item.get("journal"),
             "doi": item.get("doi"),
-            "publication_year": item.get("publication_year"),
+            "year": year,
+            "publication_year": year,
             "section": item.get("section"),
             "chunk_id": item.get("chunk_id"),
             "page_number": item.get("page_number"),
-            "excerpt": item.get("text", ""),
+            "excerpt": excerpt,
             "source_type": item.get("source_type"),
-            "origin": "local_library",
-            "availability": (
-                "abstract" if item.get("source_type") == "abstract" else "full_text"
+            "origin": origin,
+            "availability": availability,
+            "url": item.get("url"),
+            "provider": item.get("provider"),
+            "providers": item.get("providers") or (
+                [item.get("provider")] if item.get("provider") else []
             ),
-        })
+            "provider_ids": item.get("provider_ids") or {},
+            "retrieved_at": item.get("retrieved_at"),
+        }
+        sources.append(record)
     return sources
 
 
@@ -267,7 +501,15 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
     else:
         evidence_items = list(state.get("retrieved_evidence") or [])
 
-    if not evidence_items:
+    external_items = [
+        item for item in (state.get("external_evidence") or []) if isinstance(item, dict)
+    ]
+    # Verified claim classification is local-only: external metadata/abstracts
+    # are never mixed into classified verification evidence.
+    if state.get("intent") == "claim_verification" and classified_present:
+        external_items = []
+
+    if not evidence_items and not external_items:
         errors = state.get("errors", [])
         detail = f" Retrieval detail: {errors[-1]}" if errors else ""
         return {
@@ -278,8 +520,51 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             "sources": [],
         }
 
+    if external_items:
+        from app.services.evidence_fusion import fuse_sources
+
+        context_items = fuse_sources(evidence_items, external_items)
+    else:
+        context_items = evidence_items
+
     evidence_context = []
-    for item in evidence_items:
+    has_external = False
+    for item in context_items:
+        if item.get("origin") == "external_provider":
+            has_external = True
+            metadata_lines = []
+            authors = item.get("authors") or []
+            if authors:
+                metadata_lines.append(
+                    "Authors: " + ", ".join(str(author) for author in authors[:12])
+                )
+            year = item.get("publication_year") or item.get("year")
+            if year:
+                metadata_lines.append(f"Year: {year}")
+            if item.get("venue"):
+                metadata_lines.append(f"Venue: {item.get('venue')}")
+            if item.get("doi"):
+                metadata_lines.append(f"DOI: {item.get('doi')}")
+            provider = item.get("provider") or "external provider"
+            external_excerpt = (
+                item.get("text")
+                or item.get("excerpt")
+                or "(metadata only; no abstract supplied)"
+            )
+            evidence_context.append(
+                "Source type: external scholarly metadata/abstract "
+                "(not in local corpus; not claim-verified)\n"
+                f"Document ID: {item.get('doc_id', 'not available')}\n"
+                f"Title: {item.get('title', 'not available')}\n"
+                f"Provider: {provider}\n"
+                + ("\n".join(metadata_lines) + "\n" if metadata_lines else "")
+                + f"Section: {item.get('section', 'not available')}\n"
+                "Page: not available\n"
+                f"Chunk ID: {item.get('chunk_id', 'not available')}\n"
+                f"Classification: {item.get('label') or 'not run'}\n"
+                f"Evidence excerpt:\n{external_excerpt}"
+            )
+            continue
         review_note = (
             " (needs manual review; relevance unclear)"
             if item.get("verification_status") == "needs_review"
@@ -307,6 +592,13 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
         "do not invent page numbers or references. Treat multiple passages from "
         "one document as within-paper evidence, not independent replications."
     )
+    if has_external:
+        user_prompt += (
+            " External records are metadata or abstracts supplied by external "
+            "scholarly indices. Label them as external sources, never present "
+            "them as full-text or claim-verified evidence, and never invent "
+            "methods, results, page numbers, or identifiers missing from a record."
+        )
     analysis_guidance = {
         "paper_summary": (
             " Summarize the reported objectives, methods, findings, and limitations "
@@ -406,5 +698,5 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
 
     return {
         "final_report": report.strip(),
-        "sources": _collect_sources(evidence_items),
+        "sources": _collect_sources(context_items),
     }

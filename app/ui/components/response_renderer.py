@@ -46,6 +46,20 @@ AVAILABILITY_LABELS = {
     "full_text": "Full text passage",
 }
 SUMMARY_LABELS = {"en": "Summary", "mixed": "Summary", "ar": "الملخص"}
+PROVIDER_LABELS = {
+    "openalex": "OpenAlex",
+    "crossref": "Crossref",
+    "europepmc": "Europe PMC",
+    "local_library": "Local Research Library",
+    "uploaded_pdf": "Uploaded PDF",
+}
+
+
+def provider_display_name(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return PROVIDER_LABELS.get(text.lower(), text)
 
 
 def _record_text(block: Any) -> str:
@@ -226,7 +240,7 @@ def source_card_html(source: SourceRecord) -> str:
 
     origin_label = ORIGIN_LABELS.get(source.origin, "Source")
     if source.origin == "external_provider" and source.provider:
-        origin_label = f"{origin_label} · {source.provider}"
+        origin_label = f"{origin_label} · {provider_display_name(source.provider)}"
     availability_label = AVAILABILITY_LABELS.get(
         source.availability, "Metadata only"
     )

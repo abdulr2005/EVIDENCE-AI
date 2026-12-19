@@ -9,7 +9,40 @@ from retrieval.embeddings import initialize_embedding_client
 from retrieval.vector_store import load_vector_store
 
 
-def create_agent(*, predict_fn=None, predict_batch_fn=None):
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _optional_feature_callables(external_search_fn=None, plan_query_fn=None):
+    """Build optional planner/external callables according to feature flags."""
+    if plan_query_fn is None and _env_flag("QUERY_PLANNING_ENABLED", True):
+        try:
+            from app.services.query_planner import plan_query
+
+            plan_query_fn = plan_query
+        except Exception:
+            plan_query_fn = None
+
+    if external_search_fn is None and _env_flag("EXTERNAL_SEARCH_ENABLED", False):
+        try:
+            from app.services.scholarly_search import build_external_search_callable
+
+            external_search_fn = build_external_search_callable()
+        except Exception:
+            external_search_fn = None
+    return plan_query_fn, external_search_fn
+
+
+def create_agent(
+    *,
+    predict_fn=None,
+    predict_batch_fn=None,
+    plan_query_fn=None,
+    external_search_fn=None,
+):
 
     project_root = Path(__file__).resolve().parents[1]
 
@@ -57,6 +90,11 @@ def create_agent(*, predict_fn=None, predict_batch_fn=None):
         predict_fn = predict_one
         predict_batch_fn = predict_batch
 
+    plan_query_fn, external_search_fn = _optional_feature_callables(
+        external_search_fn=external_search_fn,
+        plan_query_fn=plan_query_fn,
+    )
+
     agent = build_graph(
         embedding_client=embedding_client,
         index=index,
@@ -65,7 +103,9 @@ def create_agent(*, predict_fn=None, predict_batch_fn=None):
         predict_batch_fn=predict_batch_fn,
         llm_client=llm_client,
         model=model,
-        top_k=top_k
+        top_k=top_k,
+        plan_query_fn=plan_query_fn,
+        external_search_fn=external_search_fn,
     )
 
     return agent

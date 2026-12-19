@@ -72,6 +72,10 @@ def render_settings() -> None:
     verifier_ready = (verifier_path / "config.json").is_file() and (
         verifier_path / "model.safetensors"
     ).is_file()
+    planning_enabled = bool(config.get("query_planning_enabled", True))
+    external = config.get("external_search") or {}
+    external_enabled = bool(external.get("enabled"))
+    provider_labels = external.get("provider_labels") or []
     with st.container(border=True):
         st.subheader("Models and workflows")
         _metadata_rows(
@@ -84,7 +88,12 @@ def render_settings() -> None:
                     if verifier_ready
                     else "Local SciFact DeBERTa checkpoint unavailable",
                 ),
-                ("Query rewriting", "Not implemented"),
+                (
+                    "Query planning",
+                    "Enabled · local deterministic planner"
+                    if planning_enabled
+                    else "Disabled",
+                ),
             ]
         )
 
@@ -93,10 +102,35 @@ def render_settings() -> None:
         _metadata_rows(
             [
                 ("OpenRouter", "Key configured" if api_configured else "Not configured"),
-                ("External research search", "No provider configured"),
+                (
+                    "External research search",
+                    "Enabled · " + ", ".join(provider_labels)
+                    if external_enabled
+                    else "Disabled (default)",
+                ),
+                (
+                    "External providers",
+                    ", ".join(provider_labels) if provider_labels else "None",
+                ),
+                (
+                    "Max external results per query",
+                    str(external.get("max_results", "Not configured")),
+                ),
                 ("External service availability", "Checked when a request is made"),
             ]
         )
+        if external_enabled:
+            render_notice(
+                "External search is opt-in per question. Providers return bibliographic "
+                "metadata and abstracts only; no publisher PDFs are downloaded.",
+                "info",
+            )
+        else:
+            render_notice(
+                "External scholarly search is disabled. Set EXTERNAL_SEARCH_ENABLED=true "
+                "to opt in to OpenAlex, Crossref, and Europe PMC metadata search.",
+                "info",
+            )
         if not api_configured:
             render_notice("Add an OpenRouter key to enable embeddings and answer generation.", "warning")
 

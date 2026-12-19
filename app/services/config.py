@@ -44,3 +44,21 @@ def get_retrieval_top_k() -> str:
     """Return the configured default retrieval count."""
     load_runtime_config()
     return os.getenv("RETRIEVAL_TOP_K", "5")
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    load_runtime_config()
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def is_query_planning_enabled() -> bool:
+    """Return whether local deterministic query planning is enabled."""
+    return _env_flag("QUERY_PLANNING_ENABLED", True)
+
+
+def is_external_search_enabled() -> bool:
+    """Return whether external scholarly search is enabled (default off)."""
+    return _env_flag("EXTERNAL_SEARCH_ENABLED", False)

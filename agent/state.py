@@ -10,9 +10,20 @@ class EvidenceItem(TypedDict, total=False):
     doi: str
     publication_year: int
     subject_areas: list[str]
+    authors: list[str]
+    venue: str
+    url: str
+    origin: str
+    availability: str
+    provider: str
+    providers: list[str]
+    provider_ids: dict
+    retrieved_at: str
+    source_type: str
     section: str
     page_number: int
     text: str
+    excerpt: str
     similarity_score: float
     label: EvidenceLabel
     confidence: float | None
@@ -35,7 +46,14 @@ class AgentState(TypedDict, total=False):
     conversation_history: list[dict]
     stream_generation: bool
 
+    search_queries: list[str]
+    query_plan: dict
+    use_external_search: bool
+
     retrieved_evidence: list[EvidenceItem]
+    external_evidence: list[EvidenceItem]
+    external_sources: list[dict]
+    external_errors: list[str]
     classified_evidence: list[EvidenceItem]
     excluded_evidence: list[EvidenceItem]
 

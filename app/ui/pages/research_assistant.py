@@ -126,6 +126,7 @@ def _adopt_upload(conversation: dict, uploaded_file) -> bool:
     conversation["attachment_token"] = token
     conversation["attachment_nonce"] = int(conversation.get("attachment_nonce", 0)) + 1
     conversation["include_library"] = False
+    conversation["include_external"] = False
     if replacing:
         conversation["paper_replaced"] = True
     conversation.pop("pending_question", None)
@@ -237,7 +238,12 @@ def _render_message(message: dict, index: int) -> None:
             render_assistant_message(message, index)
 
 
-def _scope_chips_html(document: dict | None, include_library: bool) -> str:
+def _scope_chips_html(
+    document: dict | None,
+    include_library: bool,
+    include_external: bool = False,
+    external_provider_labels: list[str] | None = None,
+) -> str:
     chips = []
     if document:
         file_name = html.escape(str(document.get("file_name") or "Uploaded paper"))
@@ -254,6 +260,13 @@ def _scope_chips_html(document: dict | None, include_library: bool) -> str:
             )
     else:
         chips.append('<span class="ra-scope-chip active">Local Research Library</span>')
+        if include_external:
+            provider_text = ", ".join(external_provider_labels or []) or "external providers"
+            chips.append(
+                '<span class="ra-scope-chip active">External metadata · '
+                + html.escape(provider_text)
+                + "</span>"
+            )
     return (
         '<div class="ra-scope-row">'
         '<span class="ra-scope-chip">Grounded answers · cited sources</span>'
@@ -281,12 +294,28 @@ def _streamed_text(streamed) -> str:
     return "".join(str(part) for part in streamed)
 
 
-def _stream_library_answer(question: str, history: list[dict], status) -> tuple[str, list[dict]]:
+def _stream_library_answer(
+    question: str,
+    history: list[dict],
+    status,
+    *,
+    use_external_search: bool = False,
+) -> tuple[str, list[dict]]:
     """Stream a LangGraph workflow answer with real model tokens and sources."""
     from app.services.agent import get_agent, run_research_query_stream
 
     status.write("Retrieving passages from the local research library...")
-    events = iter(run_research_query_stream(get_agent(), question, history=history))
+    if use_external_search:
+        events = iter(
+            run_research_query_stream(
+                get_agent(),
+                question,
+                history=history,
+                use_external_search=True,
+            )
+        )
+    else:
+        events = iter(run_research_query_stream(get_agent(), question, history=history))
     holder = {"final": {}, "error": None, "pending_token": None}
 
     try:
@@ -435,6 +464,8 @@ def _process_question(
     question: str,
     document: dict | None,
     include_library: bool,
+    *,
+    include_external: bool = False,
 ) -> None:
     history = list(conversation.get("messages") or [])
     append_message(
@@ -450,7 +481,12 @@ def _process_question(
     status = st.status("Researching evidence...", expanded=True)
     try:
         if document is None:
-            answer, sources = _stream_library_answer(question, history, status)
+            answer, sources = _stream_library_answer(
+                question,
+                history,
+                status,
+                use_external_search=bool(include_external),
+            )
         else:
             answer, sources = _stream_document_answer(
                 question,
@@ -520,16 +556,65 @@ def render_research_assistant() -> None:
     conversation = get_active_conversation(st.session_state)
 
     include_library = bool(conversation.get("include_library"))
+    try:
+        from app.services.scholarly_search import load_external_search_settings
+
+        external_settings = load_external_search_settings()
+        external_available = bool(external_settings.enabled)
+        external_labels = external_settings.provider_labels() if external_available else []
+    except Exception:
+        external_available = False
+        external_labels = []
+    external_key = f"assistant_include_external_{conversation['id']}"
+    if external_available and conversation.get("document") is None:
+        include_external = bool(
+            st.session_state.get(
+                external_key,
+                conversation.get("include_external", False),
+            )
+        ) and api_ok
+    else:
+        include_external = False
     st.markdown(
         '<div class="ra-page-header">'
         '<div class="ra-eyebrow">Research Assistant</div>'
         '<div class="ra-page-title">Evidence-grounded research workspace</div>'
         '<div class="ra-page-subtitle">Ask the local literature, attach a paper, and inspect every cited source.</div>'
-        f"{_scope_chips_html(conversation.get('document'), include_library)}"
+        f"{_scope_chips_html(conversation.get('document'), include_library, include_external, external_labels)}"
         "</div>",
         unsafe_allow_html=True,
     )
     document = _render_active_document(conversation, api_ok)
+
+    if external_available and document is None:
+        external_consent = st.checkbox(
+            "Include external scholarly metadata ("
+            + ", ".join(external_labels)
+            + ")",
+            value=bool(conversation.get("include_external", False)),
+            key=external_key,
+            disabled=not api_ok,
+            help=(
+                "Opt in to sending this question to the selected external metadata "
+                "providers. Results contain metadata/abstracts only and are labeled "
+                "as external sources."
+            ),
+        )
+        include_external = bool(external_consent) and api_ok
+        conversation["include_external"] = bool(external_consent)
+        if external_consent:
+            st.caption(
+                "External search sends your question to "
+                + ", ".join(external_labels)
+                + ". Returned records are metadata or abstracts only and are never "
+                "presented as local full text."
+            )
+        _store_conversation(conversation)
+    else:
+        include_external = False
+        if not external_available and conversation.get("include_external"):
+            conversation["include_external"] = False
+            _store_conversation(conversation)
 
     messages = list(conversation.get("messages") or [])
     pending = None
@@ -595,7 +680,13 @@ def render_research_assistant() -> None:
         elif api_ok:
             conversation.pop("pending_question", None)
             _store_conversation(conversation)
-            _process_question(conversation, submitted_text, document, include_library=include_library)
+            _process_question(
+                conversation,
+                submitted_text,
+                document,
+                include_library=include_library,
+                include_external=include_external,
+            )
         else:
             st.warning("Configure OpenRouter before sending a research question.")
 
@@ -608,6 +699,7 @@ def render_research_assistant() -> None:
             str(pending_question).strip(),
             document,
             include_library=include_library,
+            include_external=include_external,
         )
 
 

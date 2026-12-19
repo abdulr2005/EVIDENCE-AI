@@ -442,7 +442,45 @@ def generate_answer_stream(
 
 def source_record(hit: dict, *, uploaded: bool) -> dict:
     """Build a display-safe source record from a retrieval hit."""
-    text = str(hit.get("text") or "")
+    text = str(hit.get("text") or hit.get("excerpt") or "")
+    if not uploaded and hit.get("origin") == "external_provider":
+        provider = str(hit.get("provider") or "external provider")
+        title = hit.get("title") or "Untitled"
+        year = hit.get("publication_year") or hit.get("year")
+        availability = hit.get("availability")
+        if availability not in {"metadata_only", "abstract", "full_text"}:
+            availability = "abstract" if text.strip() else "metadata_only"
+        elif availability == "full_text":
+            availability = "abstract" if text.strip() else "metadata_only"
+        label = f"External source · {provider} · {title}"
+        if year:
+            label += f" · {year}"
+        return {
+            "source": "External Source",
+            "label": label,
+            "page_number": None,
+            "page": None,
+            "title": title,
+            "authors": hit.get("authors") or [],
+            "venue": hit.get("venue") or hit.get("journal"),
+            "publication_year": year,
+            "year": year,
+            "doc_id": hit.get("doc_id"),
+            "chunk_id": hit.get("chunk_id"),
+            "doi": hit.get("doi"),
+            "url": hit.get("url"),
+            "section": hit.get("section") or ("External abstract" if text.strip() else "External metadata"),
+            "text": text,
+            "excerpt": text,
+            "similarity_score": None,
+            "origin": "external_provider",
+            "availability": availability,
+            "provider": provider,
+            "providers": hit.get("providers") or [provider],
+            "provider_ids": hit.get("provider_ids") or {},
+            "retrieved_at": hit.get("retrieved_at"),
+            "source_type": hit.get("source_type"),
+        }
     if uploaded:
         page = hit.get("page_number")
         return {
