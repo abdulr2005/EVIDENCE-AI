@@ -449,27 +449,50 @@ def source_record(hit: dict, *, uploaded: bool) -> dict:
             "source": "Uploaded Document",
             "label": f"Uploaded document · p. {page}",
             "page_number": page,
+            "page": page,
             "title": hit.get("title") or "",
+            "authors": hit.get("authors") or [],
             "doc_id": hit.get("doc_id"),
             "chunk_id": hit.get("chunk_id"),
             "doi": hit.get("doi"),
             "section": hit.get("section") or "Uploaded PDF",
             "text": text,
             "similarity_score": hit.get("similarity_score"),
+            "origin": "uploaded_document",
+            "availability": "full_text",
+            "provider": "uploaded_pdf",
+            "source_type": "uploaded_pdf",
         }
     title = hit.get("title") or "Untitled"
     year = hit.get("publication_year") or "Year not available"
+    source_type = hit.get("source_type")
+    if source_type == "abstract":
+        availability = "abstract"
+    elif text.strip():
+        availability = "full_text"
+    else:
+        availability = "metadata_only"
     return {
         "source": "Local Research Library",
         "label": f"Local Research Library · {title} · {year}",
         "page_number": None,
+        "page": None,
         "title": title,
+        "authors": hit.get("authors") or [],
+        "venue": hit.get("venue") or hit.get("journal"),
+        "publication_year": hit.get("publication_year"),
+        "year": hit.get("publication_year"),
         "doc_id": hit.get("doc_id"),
         "chunk_id": hit.get("chunk_id"),
         "doi": hit.get("doi"),
+        "url": hit.get("url"),
         "section": hit.get("section") or "Section not available",
         "text": text,
         "similarity_score": hit.get("similarity_score"),
+        "origin": "local_library",
+        "availability": availability,
+        "provider": "local_library",
+        "source_type": source_type,
     }
 
 

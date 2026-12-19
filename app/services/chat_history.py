@@ -83,6 +83,8 @@ def append_message(
     *,
     sources: list[dict] | None = None,
     error: bool = False,
+    structured: dict | None = None,
+    language: str | None = None,
 ) -> dict:
     if role not in {"user", "assistant"}:
         raise ValueError("Message role must be user or assistant.")
@@ -101,6 +103,10 @@ def append_message(
         "error": bool(error),
         "created_at": _now(),
     }
+    if structured is not None:
+        message["structured"] = structured
+    if language in {"en", "ar", "mixed"}:
+        message["language"] = language
     conversation["messages"].append(message)
     conversation["updated_at"] = message["created_at"]
     if role == "user" and conversation["title"] == "New chat":

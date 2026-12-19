@@ -214,12 +214,19 @@ def _collect_sources(evidence_items: list[dict]) -> list[dict]:
         sources.append({
             "doc_id": item.get("doc_id"),
             "title": item.get("title", ""),
+            "authors": item.get("authors") or [],
+            "venue": item.get("venue") or item.get("journal"),
             "doi": item.get("doi"),
             "publication_year": item.get("publication_year"),
             "section": item.get("section"),
             "chunk_id": item.get("chunk_id"),
             "page_number": item.get("page_number"),
             "excerpt": item.get("text", ""),
+            "source_type": item.get("source_type"),
+            "origin": "local_library",
+            "availability": (
+                "abstract" if item.get("source_type") == "abstract" else "full_text"
+            ),
         })
     return sources
 

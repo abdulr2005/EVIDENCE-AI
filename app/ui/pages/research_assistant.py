@@ -22,6 +22,11 @@ from app.services.document_chat import (
     source_record,
 )
 from app.services.pdf import extract_uploaded_pdf
+from app.services.response_schema import build_structured_response, detect_language, text_direction
+from app.ui.components.response_renderer import (
+    render_assistant_message,
+    render_user_message,
+)
 
 
 SUGGESTED_PROMPTS = (
@@ -179,6 +184,14 @@ def _render_active_document(conversation: dict, api_ok: bool) -> dict | None:
         if not consent and document.get("index") is not None:
             document["index"] = None
             document["embeddings"] = None
+        include_library = st.checkbox(
+            "Also search the local research library",
+            value=bool(conversation.get("include_library", False)),
+            key=f"assistant_include_library_{conversation['id']}",
+            disabled=not api_ok or not consent,
+            help="Add library passages to the uploaded-paper context for the next question.",
+        )
+        conversation["include_library"] = bool(include_library) and bool(consent)
         if conversation.get("paper_replaced"):
             st.caption("Earlier answers and their sources remain above; new document questions use this paper only.")
         _store_conversation(conversation)
@@ -215,45 +228,38 @@ def _prepare_evidence(question: str, document: dict | None, include_library: boo
     return doc_hits, library_hits, library_error
 
 
-def _render_sources(sources: list[dict], turn_index: int) -> None:
-    if not sources:
-        return
-    with st.expander(f"Sources ({len(sources)})", expanded=False):
-        for index, source in enumerate(sources, 1):
-            title = html.escape(str(source.get("label") or source.get("title") or "Source"))
-            st.markdown(f"**{index}. {title}**")
-            details = [
-                f"{label}: {source[key]}"
-                for key, label in (
-                    ("doc_id", "Document"),
-                    ("section", "Section"),
-                    ("page_number", "Page"),
-                    ("chunk_id", "Passage"),
-                )
-                if source.get(key) not in (None, "")
-            ]
-            if source.get("similarity_score") is not None:
-                details.append(f"Similarity: {float(source['similarity_score']):.3f}")
-            if details:
-                st.caption(" · ".join(details))
-            if source.get("doi"):
-                st.link_button(
-                    "Open DOI",
-                    f"https://doi.org/{source['doi']}",
-                    key=f"assistant_doi_{turn_index}_{index}_{source.get('chunk_id', '')}",
-                )
-            excerpt = str(source.get("text") or source.get("excerpt") or "").strip()
-            if excerpt:
-                st.markdown(f"> {html.escape(excerpt[:1000])}")
-
-
 def _render_message(message: dict, index: int) -> None:
-    with st.chat_message(message.get("role", "assistant")):
-        st.markdown(message.get("content", ""))
-        if message.get("error"):
-            st.caption("This request did not complete. Your conversation is still saved.")
-        if message.get("role") == "assistant":
-            _render_sources(message.get("sources") or [], index)
+    role = message.get("role", "assistant")
+    with st.chat_message(role):
+        if role == "user":
+            render_user_message(message)
+        else:
+            render_assistant_message(message, index)
+
+
+def _scope_chips_html(document: dict | None, include_library: bool) -> str:
+    chips = []
+    if document:
+        file_name = html.escape(str(document.get("file_name") or "Uploaded paper"))
+        chips.append(
+            f'<span class="ra-scope-chip active">Uploaded paper · {file_name}</span>'
+        )
+        if include_library:
+            chips.append(
+                '<span class="ra-scope-chip active">Local Research Library</span>'
+            )
+        else:
+            chips.append(
+                '<span class="ra-scope-chip">Local Research Library · off</span>'
+            )
+    else:
+        chips.append('<span class="ra-scope-chip active">Local Research Library</span>')
+    return (
+        '<div class="ra-scope-row">'
+        '<span class="ra-scope-chip">Grounded answers · cited sources</span>'
+        + "".join(chips)
+        + "</div>"
+    )
 
 
 def _apply_status_event(status, event: dict) -> None:
@@ -341,7 +347,9 @@ def _stream_library_answer(question: str, history: list[dict], status) -> tuple[
                 except Exception as exc:
                     holder["error"] = str(exc)
 
-            streamed = _streamed_text(st.write_stream(token_generator()))
+            direction = text_direction(question)
+            with st.container(key=f"ra_live_stream_{direction}"):
+                streamed = _streamed_text(st.write_stream(token_generator()))
         final = holder.get("final") or {}
         answer = str(final.get("final_report") or streamed or "").strip()
         if holder["error"]:
@@ -351,7 +359,10 @@ def _stream_library_answer(question: str, history: list[dict], status) -> tuple[
         if answer.startswith("Answer generation failed:"):
             raise RuntimeError(answer)
         if not streamed:
-            st.markdown(answer)
+            response = build_structured_response(answer, [], language=detect_language(question))
+            from app.ui.components.response_renderer import blocks_to_html
+
+            st.markdown(blocks_to_html(response, raw_content=answer), unsafe_allow_html=True)
         sources = [
             source_record(
                 {**item, "text": item.get("text") or item.get("excerpt", "")},
@@ -405,7 +416,9 @@ def _stream_document_answer(
             except Exception as exc:
                 holder["error"] = str(exc)
 
-        streamed = _streamed_text(st.write_stream(token_generator()))
+        direction = text_direction(question)
+        with st.container(key=f"ra_live_stream_{direction}"):
+            streamed = _streamed_text(st.write_stream(token_generator()))
         if holder["error"]:
             raise RuntimeError(holder["error"])
         answer = streamed.strip()
@@ -424,9 +437,15 @@ def _process_question(
     include_library: bool,
 ) -> None:
     history = list(conversation.get("messages") or [])
-    append_message(st.session_state, conversation["id"], "user", question)
+    append_message(
+        st.session_state,
+        conversation["id"],
+        "user",
+        question,
+        language=detect_language(question),
+    )
     with st.chat_message("user"):
-        st.markdown(question)
+        render_user_message({"role": "user", "content": question})
 
     status = st.status("Researching evidence...", expanded=True)
     try:
@@ -441,12 +460,15 @@ def _process_question(
                 conversation,
                 status,
             )
+        structured = build_structured_response(answer, sources)
         append_message(
             st.session_state,
             conversation["id"],
             "assistant",
             answer,
             sources=sources,
+            structured=structured.to_dict(),
+            language=structured.language,
         )
         _record_activity(question)
     except Exception as exc:
@@ -497,10 +519,20 @@ def render_research_assistant() -> None:
     _migrate_legacy_ra_state(conversation)
     conversation = get_active_conversation(st.session_state)
 
-    st.markdown("## Research Assistant")
+    include_library = bool(conversation.get("include_library"))
+    st.markdown(
+        '<div class="ra-page-header">'
+        '<div class="ra-eyebrow">Research Assistant</div>'
+        '<div class="ra-page-title">Evidence-grounded research workspace</div>'
+        '<div class="ra-page-subtitle">Ask the local literature, attach a paper, and inspect every cited source.</div>'
+        f"{_scope_chips_html(conversation.get('document'), include_library)}"
+        "</div>",
+        unsafe_allow_html=True,
+    )
     document = _render_active_document(conversation, api_ok)
 
     messages = list(conversation.get("messages") or [])
+    pending = None
     if messages:
         for index, message in enumerate(messages):
             _render_message(message, index)
@@ -514,7 +546,6 @@ def render_research_assistant() -> None:
         )
         prompts = DOCUMENT_PROMPTS if document else SUGGESTED_PROMPTS
         prompt_cols = st.columns(2)
-        pending = None
         for index, prompt in enumerate(prompts):
             with prompt_cols[index % 2]:
                 if st.button(
@@ -540,7 +571,7 @@ def render_research_assistant() -> None:
         max_upload_size=max_mb,
     )
 
-    submitted_text = locals().get("pending") or ""
+    submitted_text = pending or ""
     attached_files = []
     if submission is not None:
         submitted_text = getattr(submission, "text", submission if isinstance(submission, str) else "")
@@ -564,7 +595,7 @@ def render_research_assistant() -> None:
         elif api_ok:
             conversation.pop("pending_question", None)
             _store_conversation(conversation)
-            _process_question(conversation, submitted_text, document, include_library=False)
+            _process_question(conversation, submitted_text, document, include_library=include_library)
         else:
             st.warning("Configure OpenRouter before sending a research question.")
 
@@ -576,7 +607,7 @@ def render_research_assistant() -> None:
             conversation,
             str(pending_question).strip(),
             document,
-            include_library=False,
+            include_library=include_library,
         )
 
 
