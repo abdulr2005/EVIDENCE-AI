@@ -106,7 +106,7 @@ render_external_research()
     assert "Some providers did not respond" in rendered
 
 
-def test_research_assistant_external_scope_is_opt_in_and_renders_sources(monkeypatch):
+def test_research_assistant_external_consent_is_contextual_and_never_remembered(monkeypatch):
     settings = ExternalSearchSettings(
         enabled=True,
         providers=("openalex", "crossref"),
@@ -122,32 +122,47 @@ import app.services.agent as agent_service
 components.render_sidebar_status = lambda: None
 assistant.is_api_configured = lambda: True
 agent_service.get_agent = lambda: "mock-graph"
-captured = {}
+st.session_state.setdefault("mock_calls", [])
+
+def mock_probe(question):
+    # The local library only has a weak, loosely related passage.
+    return [
+        {
+            "doc_id": "L1", "chunk_id": "l1", "title": "Weak local match",
+            "section": "Results", "text": "A loosely related local passage.",
+            "similarity_score": 0.21,
+        }
+    ]
+
+assistant.retrieve_library_context = mock_probe
 
 def mock_stream(agent, question, history=None, intent="research", use_external_search=False):
-    captured["use_external_search"] = use_external_search
+    st.session_state["mock_calls"].append(
+        {"question": question, "use_external_search": use_external_search}
+    )
     def event_gen():
         yield {"type": "status", "stage": "retrieve", "message": "Retrieving passages..."}
-        yield {"type": "token", "text": "Local answer [S1]."}
+        yield {"type": "token", "text": "Answer for " + question}
+        sources = [
+            {
+                "doc_id": "P1", "title": "Study one", "publication_year": 2024,
+                "section": "Results", "chunk_id": "P1_results_1",
+                "excerpt": "A result passage.", "origin": "local_library",
+                "availability": "full_text"
+            }
+        ]
+        if use_external_search:
+            sources.append({
+                "doc_id": "openalex:W9", "title": "External <script>alert(1)</script> paper",
+                "publication_year": 2025, "chunk_id": "openalex:W9:abstract",
+                "section": "External abstract", "excerpt": "External abstract.",
+                "doi": "10.1000/ext", "url": "https://example.org/ext",
+                "origin": "external_provider", "availability": "abstract",
+                "provider": "OpenAlex", "providers": ["OpenAlex"],
+                "retrieved_at": "2026-01-01T00:00:00+00:00"
+            })
         yield {"type": "final", "result": {
-            "final_report": "Local answer [S1].",
-            "sources": [
-                {
-                    "doc_id": "P1", "title": "Study one", "publication_year": 2024,
-                    "section": "Results", "chunk_id": "P1_results_1",
-                    "excerpt": "A result passage.", "origin": "local_library",
-                    "availability": "full_text"
-                },
-                {
-                    "doc_id": "openalex:W9", "title": "External <script>alert(1)</script> paper",
-                    "publication_year": 2025, "chunk_id": "openalex:W9:abstract",
-                    "section": "External abstract", "excerpt": "External abstract.",
-                    "doi": "10.1000/ext", "url": "https://example.org/ext",
-                    "origin": "external_provider", "availability": "abstract",
-                    "provider": "OpenAlex", "providers": ["OpenAlex"],
-                    "retrieved_at": "2026-01-01T00:00:00+00:00"
-                }
-            ]
+            "final_report": "Answer for " + question, "sources": sources
         }}
     return event_gen()
 
@@ -158,40 +173,68 @@ assistant.render_research_assistant()
     app = AppTest.from_string(script, default_timeout=30).run()
     assert not app.exception
     conversation_id = app.session_state["active_workspace_conversation"]
-    checkbox = next(
-        item
-        for item in app.checkbox
-        if item.key == f"assistant_include_external_{conversation_id}"
-    )
-    assert checkbox.value is False
-    rendered = "\n".join(item.value for item in app.markdown)
-    assert "External metadata" not in rendered
 
-    checkbox.set_value(True).run()
-    assert not app.exception
-    rendered = "\n".join(item.value for item in app.markdown)
-    assert "External metadata · OpenAlex, Crossref" in rendered
-
+    # Question 1: local evidence is insufficient, so the assistant explains and
+    # offers a per-question choice without invoking any provider or generation.
     app.chat_input[0].set_value("What does climate evidence show?").run()
     assert not app.exception
+    assert app.session_state["mock_calls"] == []
+    rendered = "\n".join(item.value for item in app.markdown)
+    assert "Would you like me to search external scholarly sources?" in rendered
+    yes_key = f"assistant_external_yes_{conversation_id}"
+    no_key = f"assistant_external_no_{conversation_id}"
+    assert any(button.key == yes_key for button in app.button)
+    assert any(button.key == no_key for button in app.button)
+
+    # Choosing "No" continues local-only, communicates the limitation, and does
+    # not contact external providers.
+    next(button for button in app.button if button.key == no_key).click().run()
+    assert not app.exception
+    assert [
+        call["use_external_search"] for call in app.session_state["mock_calls"]
+    ] == [False]
     conversation = next(
         item
         for item in app.session_state["workspace_conversations"]
         if item["id"] == conversation_id
     )
-    assert conversation["include_external"] is True
-    messages = conversation["messages"]
-    assert [message["role"] for message in messages] == ["user", "assistant"]
+    assert conversation["messages"][-1]["limitations"]
+    assert conversation["messages"][-1]["sources"][0]["origin"] == "local_library"
+
+    # A new question must ask again: a previous "No" never persists.
+    app.chat_input[0].set_value("A second climate question?").run()
+    assert not app.exception
+    assert len(app.session_state["mock_calls"]) == 1
+    rendered = "\n".join(item.value for item in app.markdown)
+    assert "Would you like me to search external scholarly sources?" in rendered
+
+    # Approving external search applies only to this question.
+    next(button for button in app.button if button.key == yes_key).click().run()
+    assert not app.exception
+    assert [
+        call["use_external_search"] for call in app.session_state["mock_calls"]
+    ] == [False, True]
+    conversation = next(
+        item
+        for item in app.session_state["workspace_conversations"]
+        if item["id"] == conversation_id
+    )
     external_sources = [
         source
-        for source in messages[1]["sources"]
+        for source in conversation["messages"][-1]["sources"]
         if source.get("origin") == "external_provider"
     ]
     assert external_sources and external_sources[0]["availability"] == "abstract"
-    assert messages[1]["structured"]["sources"][1]["origin"] == "external_provider"
-
     rendered = "\n".join(item.value for item in app.markdown)
     assert "External source · OpenAlex" in rendered
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered
     assert "<script>alert" not in rendered
     assert "Abstract only" in rendered
+
+    # A later question still requires its own consent: no silent external run.
+    app.chat_input[0].set_value("A third climate question?").run()
+    assert not app.exception
+    assert len(app.session_state["mock_calls"]) == 2
+    rendered = "\n".join(item.value for item in app.markdown)
+    assert "Would you like me to search external scholarly sources?" in rendered
+

@@ -372,11 +372,40 @@ def test_bootstrap_sync_stages_validates_and_promotes_without_touching_baseline(
     assert pointer.exists()
     pointer_data = versioning.read_pointer(pointer, tmp_path)
     assert pointer_data["active"]["version_id"] == "v1"
-    assert pointer_data["previous"] == []
+    # First promotion records the configured baseline as an explicit rollback
+    # target so the original index can always be restored.
+    assert [item["version_id"] for item in pointer_data["previous"]] == ["baseline"]
+    assert pointer_data["previous"][0]["origin"] == "configured_baseline"
+    assert pointer_data["previous"][0]["document_count"] == 2
     assert versioning.resolve_active_index_path(
         baseline, pointer_path=pointer, project_root=tmp_path
     ) == final_dir.resolve(strict=False)
     assert _snapshot_dir(baseline) == baseline_before
+
+    # The first-promotion recovery path: roll back to the untouched baseline.
+    rollback = versioning.rollback_active_index(
+        pointer_path=pointer, versions_dir=versions, project_root=tmp_path
+    )
+    assert rollback["active"]["version_id"] == "baseline"
+    assert Path(rollback["index_dir"]).resolve(strict=False) == baseline.resolve(strict=False)
+    assert versioning.resolve_active_index_path(
+        baseline, pointer_path=pointer, project_root=tmp_path
+    ) == baseline.resolve(strict=False)
+    assert _snapshot_dir(baseline) == baseline_before
+
+    # Re-promoting the validated version restores it exactly.
+    versioning.promote_index(
+        final_dir,
+        pointer_path=pointer,
+        versions_dir=versions,
+        version_id="v1",
+        project_root=tmp_path,
+        expected_dimension=2,
+        embedding_model="test-model",
+        require_manifest=True,
+    )
+    pointer_data = versioning.read_pointer(pointer, tmp_path)
+    assert pointer_data["active"]["version_id"] == "v1"
 
     status = versioning.get_index_status(
         pointer_path=pointer, versions_dir=versions, project_root=tmp_path

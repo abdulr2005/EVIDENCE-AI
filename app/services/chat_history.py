@@ -94,6 +94,9 @@ def append_message(
     error: bool = False,
     structured: dict | None = None,
     language: str | None = None,
+    info_notice: bool = False,
+    title: str | None = None,
+    limitations: str | None = None,
 ) -> dict:
     if role not in {"user", "assistant"}:
         raise ValueError("Message role must be user or assistant.")
@@ -116,6 +119,12 @@ def append_message(
         message["structured"] = structured
     if language in {"en", "ar", "mixed"}:
         message["language"] = language
+    if info_notice:
+        message["info_notice"] = True
+        if isinstance(title, str) and title.strip():
+            message["title"] = title.strip()
+    if isinstance(limitations, str) and limitations.strip():
+        message["limitations"] = limitations.strip()
     conversation["messages"].append(message)
     if len(conversation["messages"]) > MAX_MESSAGES_PER_CONVERSATION:
         del conversation["messages"][:-MAX_MESSAGES_PER_CONVERSATION]

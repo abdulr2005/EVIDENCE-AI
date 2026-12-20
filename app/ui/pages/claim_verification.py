@@ -17,7 +17,7 @@ from app.styles.theme import (
     render_topbar,
 )
 from ml.calibration import get_calibration_status
-from retrieval.retriever import summarize_retrieval_sources
+from retrieval.retriever import summarize_passage_group, summarize_retrieval_sources
 
 
 GROUPS = (
@@ -27,11 +27,28 @@ GROUPS = (
 )
 
 
+def _group_summary(results: list[dict], label: str) -> dict:
+    return summarize_passage_group(list(results or []), label=label)
+
+
 def _render_prediction_group(title: str, label: str, results: list[dict]):
     st.subheader(f"{title} ({len(results)})")
     if not results:
         st.caption("No passages received this label.")
         return
+    summary = _group_summary(
+        results,
+        {
+            "SUPPORT": "supporting",
+            "CONTRADICT": "contradicting",
+            "NEI": "insufficient-evidence",
+        }.get(label, "evidence"),
+    )
+    if summary["message"]:
+        st.caption(
+            summary["message"]
+            + " — passages are retrieval units, not independent scientific studies."
+        )
     status_class = {
         "SUPPORT": "verification-support",
         "CONTRADICT": "verification-contradict",
@@ -294,6 +311,24 @@ def render_claim_verification():
         f"Excluded {len(excluded)} unrelated passage(s). "
         "These are passage-level predictions, not a global claim verdict."
     )
+    support_papers = summarize_passage_group(results["supporting"], label="supporting")
+    contradict_papers = summarize_passage_group(
+        results["contradicting"], label="contradicting"
+    )
+    nei_papers = summarize_passage_group(
+        results["insufficient"], label="insufficient-evidence"
+    )
+    group_sentences = [
+        summary["message"]
+        for summary in (support_papers, contradict_papers, nei_papers)
+        if summary["message"]
+    ]
+    if group_sentences:
+        st.caption(
+            "Grouped by source document: " + "; ".join(group_sentences) + ". "
+            "Multiple passages from one paper are not independent studies; only "
+            "unique-paper counts describe distinct source documents."
+        )
     source_summary = summarize_retrieval_sources(results["items"])
     if source_summary["passage_count"]:
         st.caption(source_summary["message"])

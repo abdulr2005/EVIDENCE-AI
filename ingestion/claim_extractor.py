@@ -16,8 +16,16 @@ verifiable claims from this research-paper page. Apply these roles carefully:
 - supporting_finding: meaningful results or evidence that directly support a
   main finding.
 - background: definitions, problem setup, notation, mathematical preliminaries,
-  and procedural or methodological descriptions. These are not findings merely
-  because they are technical or use equations.
+  and cited prior work. These are not findings merely because they are technical
+  or use equations. Do not classify this paper's own experimental or
+  methodological descriptions as background.
+- hypothesis: a testable hypothesis, research question, or prediction that the
+  authors explicitly state (for example H1/H2/H3 statements, "we hypothesize",
+  "we predict"). These are not findings.
+- methods: how this study was conducted: experimental design, procedure, data
+  collection, participants or samples, instruments, materials, datasets, and
+  analysis setup described by the authors. These are design facts, not
+  background definitions and not findings.
 - interpretation: an interpretation explicitly stated by the authors.
 - limitation: a limitation explicitly stated by the authors.
 Do not promote intermediate proof steps or technical properties to main
@@ -38,12 +46,21 @@ Every source_excerpt must be copied faithfully from the supplied page text.
 Return ONLY a strictly valid JSON array with objects containing claim_text,
 source_excerpt, claim_role, and attribution. Escape quotes and backslashes
 correctly inside JSON strings; JSON strings must double a LaTeX backslash.
-Allowed roles: main_finding, supporting_finding, background, interpretation,
-limitation. Allowed attribution: authors, cited_prior_work, unclear. Do not
-assign SUPPORT, CONTRADICT, or NEI. Return [] if no meaningful claims exist.
+Allowed roles: main_finding, supporting_finding, background, hypothesis,
+methods, interpretation, limitation. Allowed attribution: authors,
+cited_prior_work, unclear. Do not assign SUPPORT, CONTRADICT, or NEI. Return []
+if no meaningful claims exist.
 """.strip()
 
-VALID_ROLES = {"main_finding", "supporting_finding", "background", "interpretation", "limitation"}
+VALID_ROLES = {
+    "main_finding",
+    "supporting_finding",
+    "background",
+    "hypothesis",
+    "methods",
+    "interpretation",
+    "limitation",
+}
 VALID_ATTRIBUTIONS = {"authors", "cited_prior_work", "unclear"}
 VALIDATION_ACCEPTED = "Accepted"
 VALIDATION_REJECTED = "Rejected"
@@ -69,11 +86,175 @@ def _reject_json_constant(value):
     raise ValueError(f"non-standard JSON constant {value!r}")
 
 
+_PUNCTUATION_FOLD = str.maketrans(
+    {
+        "\u2018": "'",
+        "\u2019": "'",
+        "\u201b": "'",
+        "\u2032": "'",
+        "\u201c": '"',
+        "\u201d": '"',
+        "\u201e": '"',
+        "\u2033": '"',
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2014": "-",
+        "\u2015": "-",
+        "\u2212": "-",
+        "\u2026": "...",
+        "\ufeff": "",
+        "\u200b": "",
+        "\u200c": "",
+        "\u200d": "",
+    }
+)
+
+
 def normalize_source_text(text: str) -> str:
-    """Normalize PDF and model text while joining line-break hyphenation."""
+    """Normalize PDF and model text while joining line-break hyphenation.
+
+    Normalization folds unicode punctuation (quotes, dashes, ellipsis),
+    removes soft/zero-width characters, joins hyphenation across line breaks,
+    and collapses whitespace so the same sentence extracted with different
+    line/page artifacts compares equal.
+    """
     text = unicodedata.normalize("NFKC", text or "").replace("\u00ad", "")
+    text = text.translate(_PUNCTUATION_FOLD)
     text = re.sub(r"(?<=\w)-[ \t]*\r?\n[ \t]*(?=\w)", "", text)
     return " ".join(text.split()).casefold()
+
+
+MATCH_ACCEPT_COVERAGE = 0.92
+MATCH_AMBIGUOUS_COVERAGE = 0.70
+MATCH_MIN_EXCERPT_CHARS = 16
+MATCH_MIN_EXCERPT_WORDS = 4
+
+
+def _matching_coverage(needle: str, haystack: str) -> float:
+    """Fraction of the excerpt's characters found in the page text in order."""
+    if not needle:
+        return 0.0
+    matcher = SequenceMatcher(None, needle, haystack, autojunk=False)
+    matched = sum(size for _, _, size in matcher.get_matching_blocks())
+    return matched / len(needle)
+
+
+def match_source_excerpt(source_excerpt: str, page_text: str) -> dict:
+    """Match one extracted excerpt against the page it claims to come from.
+
+    Returns a dictionary with ``status`` (``matched``, ``ambiguous``,
+    ``failed``), ``method`` (``exact``, ``normalized``, ``none``), ``coverage``
+    (character-level match fraction), and ``reason`` when a human should
+    review. A failed or ambiguous match is a traceability problem in the
+    extraction pipeline; it is never treated as evidence that a claim is
+    scientifically false.
+    """
+    excerpt = normalize_source_text(source_excerpt)
+    page = normalize_source_text(page_text)
+    if not excerpt:
+        return {
+            "status": "failed",
+            "method": "empty",
+            "coverage": 0.0,
+            "reason": "Source excerpt is empty and cannot be verified against the page.",
+        }
+    words = re.findall(r"[\w]+", excerpt, flags=re.UNICODE)
+    if len(excerpt) < MATCH_MIN_EXCERPT_CHARS or len(words) < MATCH_MIN_EXCERPT_WORDS:
+        if excerpt and excerpt in page:
+            return {"status": "matched", "method": "exact", "coverage": 1.0, "reason": None}
+        return {
+            "status": "failed",
+            "method": "none",
+            "coverage": 0.0,
+            "reason": (
+                "Source excerpt is too short for reliable verification against the "
+                "extracted page text."
+            ),
+        }
+    if excerpt in page:
+        return {"status": "matched", "method": "exact", "coverage": 1.0, "reason": None}
+    coverage = _matching_coverage(excerpt, page)
+    if coverage >= MATCH_ACCEPT_COVERAGE:
+        return {
+            "status": "matched",
+            "method": "normalized",
+            "coverage": coverage,
+            "reason": None,
+        }
+    if coverage >= MATCH_AMBIGUOUS_COVERAGE:
+        return {
+            "status": "ambiguous",
+            "method": "normalized",
+            "coverage": coverage,
+            "reason": (
+                f"Source excerpt only partially matches the extracted page "
+                f"({coverage:.0%} character match). PDF extraction or text "
+                "normalization may prevent reliable verification; manual review is "
+                "needed. An unmatched excerpt does not mean the claim is false."
+            ),
+        }
+    return {
+        "status": "failed",
+        "method": "none",
+        "coverage": coverage,
+        "reason": (
+            f"Source excerpt could not be matched to the extracted page "
+            f"({coverage:.0%} character match). Page-level attribution cannot be "
+            "established from the available extraction; manual review is needed. An "
+            "unmatched excerpt does not mean the claim is false."
+        ),
+    }
+
+
+_HYPOTHESIS_MARKER_RE = re.compile(
+    r"(?:^\s*\(?h[1-9]\d*\)?[\s.:\-)\u2013])"
+    r"|\b(?:we|the authors)\s+(?:hypothesize|hypothesise|hypothesized|hypothesised|posit|predict)\b"
+    r"|\bit\s+is\s+(?:hypothesized|hypothesised|predicted)\s+that\b"
+    r"|\bhypothesis\s+[1-9]\d*\b"
+    r"|\bwe\s+expect\b",
+    re.IGNORECASE,
+)
+_METHODS_MARKER_RE = re.compile(
+    r"\b(?:we|the authors|this (?:paper|study|work|article))\s+"
+    r"(?:conducted|perform(?:ed)?|implement(?:ed)?|ran|carried out|design(?:ed)?|"
+    r"recruit(?:ed)?|collect(?:ed|s)?|administer(?:ed)?|measur(?:ed|e)|test(?:ed)?|"
+    r"train(?:ed)?|simulat(?:ed|e)|us(?:ed|e)|utiliz(?:ed|e)|utilis(?:ed|e)|"
+    r"appl(?:ied|y)|evaluat(?:ed|e))\b"
+    r"|\b(?:participants|subjects|respondents|samples|datasets?)\s+(?:were|was|are|is)\b"
+    r"|\bexperimental (?:design|setup|procedure|conditions?|protocol)\b"
+    r"|\b(?:study|experiment|trial|survey)\s+(?:design|protocol|procedure)\b"
+    r"|\bdata\s+(?:collection|analysis|were collected|was collected)\b"
+    r"|\b(?:test|training|validation|evaluation)\s+set\b",
+    re.IGNORECASE,
+)
+_ROLE_MARKER_CORRECTABLE = {"main_finding", "supporting_finding", "background", "interpretation"}
+
+
+def _apply_role_correction(claim: dict) -> tuple[str, str | None]:
+    """Narrowly reclassify explicit hypotheses and study-design facts.
+
+    Only unambiguous markers move a category, and only for author-attributed
+    claims. Ambiguous text keeps its model-assigned role rather than being
+    forced into a category.
+    """
+    role = claim["claim_role"]
+    attribution = claim["attribution"]
+    text = claim["claim_text"]
+    if attribution != "authors":
+        return role, None
+    if role != "hypothesis" and role in _ROLE_MARKER_CORRECTABLE and _HYPOTHESIS_MARKER_RE.search(text):
+        return (
+            "hypothesis",
+            "Reclassified as a hypothesis: the claim text states a hypothesis explicitly.",
+        )
+    if role == "background" and _METHODS_MARKER_RE.search(text):
+        return (
+            "methods",
+            "Reclassified as methods/study design: the claim text describes how the study was conducted.",
+        )
+    return role, None
 
 
 def build_claim_extraction_prompt(page_text: str, page_number: int | None = None) -> str:
@@ -303,6 +484,8 @@ def _candidate_record(
     validation_status: str,
     claim_role=None,
     attribution=None,
+    source_match_score=None,
+    source_match_method=None,
 ) -> dict:
     return {
         "page_number": page_number,
@@ -310,6 +493,8 @@ def _candidate_record(
         "claim_text": claim_text,
         "source_excerpt": source_excerpt,
         "source_match_status": source_match_status,
+        "source_match_score": source_match_score,
+        "source_match_method": source_match_method,
         "claim_role": claim_role,
         "attribution": attribution,
         "validation_status": validation_status,
@@ -318,11 +503,21 @@ def _candidate_record(
 
 
 def _validate_claim_items(items: list, page_text: str, page_number: int):
+    """Classify every candidate into one validation outcome.
+
+    Order of judgment:
+    1. Structural/validity checks run first. Clearly incomplete, placeholder,
+       or unreadable candidates are Rejected.
+    2. Source matching then verifies page-level traceability. Matched excerpts
+       are accepted (with the category corrections applied); ambiguous or
+       failed source matches become Needs Review, never Rejected, because an
+       unmatched excerpt is an extraction-traceability problem rather than
+       evidence that the claim is false.
+    """
     accepted, rejected, needs_review = [], [], []
-    normalized_page = normalize_source_text(page_text)
     for i, raw_claim in enumerate(items, start=1):
         reason = None
-        source_match_status = "not_checked"
+        source_match = {"status": "not_checked", "method": None, "coverage": None}
         claim = dict(raw_claim) if isinstance(raw_claim, dict) else raw_claim
         claim_text = claim.get("claim_text", "") if isinstance(claim, dict) else ""
         source_excerpt = claim.get("source_excerpt", "") if isinstance(claim, dict) else ""
@@ -342,23 +537,15 @@ def _validate_claim_items(items: list, page_text: str, page_number: int):
             elif claim["attribution"] not in VALID_ATTRIBUTIONS:
                 reason = f"Invalid attribution: {claim['attribution']!r}."
             else:
-                normalized_excerpt = normalize_source_text(source_excerpt)
-                source_match_status = (
-                    "matched"
-                    if normalized_excerpt and normalized_excerpt in normalized_page
-                    else "failed"
-                )
-                if source_match_status == "failed":
-                    reason = "Source excerpt could not be matched to the original extracted page."
-                else:
-                    reason = _quality_issue(claim_text, source_excerpt)
-                    if not reason and claim["attribution"] == "cited_prior_work":
-                        if claim["claim_role"] == "main_finding":
-                            claim["claim_role"] = "background"
-                        elif claim["claim_role"] == "supporting_finding" and not _PRIOR_WORK_SUPPORT_LINK.search(
-                            f"{claim_text} {source_excerpt}"
-                        ):
-                            claim["claim_role"] = "background"
+                source_match = match_source_excerpt(source_excerpt, page_text)
+                reason = _quality_issue(claim_text, source_excerpt)
+                if not reason and claim["attribution"] == "cited_prior_work":
+                    if claim["claim_role"] == "main_finding":
+                        claim["claim_role"] = "background"
+                    elif claim["claim_role"] == "supporting_finding" and not _PRIOR_WORK_SUPPORT_LINK.search(
+                        f"{claim_text} {source_excerpt}"
+                    ):
+                        claim["claim_role"] = "background"
         if reason:
             rejected.append(
                 _candidate_record(
@@ -366,14 +553,39 @@ def _validate_claim_items(items: list, page_text: str, page_number: int):
                     claim_index=i,
                     claim_text=claim_text,
                     source_excerpt=source_excerpt,
-                    source_match_status=source_match_status,
+                    source_match_status=source_match["status"],
                     reason=reason,
                     validation_status=VALIDATION_REJECTED,
                     claim_role=raw_role,
                     attribution=raw_attribution,
+                    source_match_score=source_match.get("coverage"),
+                    source_match_method=source_match.get("method"),
                 )
             )
             continue
+
+        corrected_role, role_note = _apply_role_correction(claim)
+        claim["claim_role"] = corrected_role
+
+        if source_match["status"] != "matched":
+            needs_review.append(
+                _candidate_record(
+                    page_number=page_number,
+                    claim_index=i,
+                    claim_text=claim_text,
+                    source_excerpt=source_excerpt,
+                    source_match_status=source_match["status"],
+                    reason=source_match.get("reason")
+                    or "Source matching is ambiguous or unsuccessful; manual review is needed.",
+                    validation_status=VALIDATION_NEEDS_REVIEW,
+                    claim_role=claim["claim_role"],
+                    attribution=claim["attribution"],
+                    source_match_score=source_match.get("coverage"),
+                    source_match_method=source_match.get("method"),
+                )
+            )
+            continue
+
         review_reason = _needs_review_issue(claim_text, source_excerpt)
         if review_reason:
             needs_review.append(
@@ -382,11 +594,13 @@ def _validate_claim_items(items: list, page_text: str, page_number: int):
                     claim_index=i,
                     claim_text=claim_text,
                     source_excerpt=source_excerpt,
-                    source_match_status=source_match_status,
+                    source_match_status=source_match["status"],
                     reason=review_reason,
                     validation_status=VALIDATION_NEEDS_REVIEW,
                     claim_role=claim["claim_role"],
                     attribution=claim["attribution"],
+                    source_match_score=source_match.get("coverage"),
+                    source_match_method=source_match.get("method"),
                 )
             )
             continue
@@ -398,6 +612,9 @@ def _validate_claim_items(items: list, page_text: str, page_number: int):
             "claim_role": claim["claim_role"],
             "attribution": claim["attribution"],
             "source_match_status": "verified",
+            "source_match_method": source_match.get("method"),
+            "source_match_score": source_match.get("coverage"),
+            "category_note": role_note,
             "validation_status": VALIDATION_ACCEPTED,
         })
     return accepted, rejected, needs_review
@@ -518,7 +735,19 @@ def reconcile_claim_result(result: dict) -> dict:
     rejected = []
     for item in raw_rejected:
         marker = str(item.get("validation_status") or "").strip().casefold().replace("_", " ")
-        if marker == "needs review":
+        reason = str(item.get("reason") or "")
+        source_match_failure = bool(
+            re.match(
+                r"\s*source excerpt (?:could not be matched|only partially matches)",
+                reason,
+                re.IGNORECASE,
+            )
+        )
+        if marker == "needs review" or (
+            source_match_failure and item.get("source_match_status") in {"failed", "ambiguous"}
+        ):
+            if source_match_failure and item.get("source_match_status") not in {"failed", "ambiguous"}:
+                item["source_match_status"] = "failed"
             needs_review.append(item)
         else:
             rejected.append(item)
@@ -553,10 +782,13 @@ def reconcile_claim_result(result: dict) -> dict:
         VALIDATION_NEEDS_REVIEW: needs_review_count,
     }
     source["validation_status_definition"] = (
-        "Accepted = source excerpt matched the extracted page and structural/math checks passed "
-        "(not scientific verification); Rejected = failed structural, OCR/math, duplicate, or "
-        "source-excerpt validation; Needs Review = source matched but ambiguous OCR/math anomalies "
-        "require manual review and the item is not accepted."
+        "Accepted = the candidate passed structural/OCR checks and its source excerpt matched "
+        "the extracted page (traceability only, not scientific verification); Rejected = the "
+        "candidate clearly failed structural rules (fragment, unusably short text, invalid "
+        "structure, placeholder, corrupted notation) or duplicate/prior-work policy; Needs "
+        "Review = source matching was ambiguous or unsuccessful, or PDF extraction/normalization "
+        "prevents reliable verification, so the item requires human review. An unmatched excerpt "
+        "is never treated as evidence that a claim is false."
     )
     source["source_matched_claims"] = sum(
         claim.get("source_match_status", claim.get("validation_status")) == "verified"
@@ -569,6 +801,15 @@ def reconcile_claim_result(result: dict) -> dict:
     source["source_match_errors"] = sum(
         item.get("source_match_status") == "failed"
         for item in rejected + needs_review
+    )
+    source["source_match_ambiguous"] = sum(
+        item.get("source_match_status") == "ambiguous"
+        for item in rejected + needs_review
+    )
+    source["needs_review_definition"] = (
+        "Needs Review items require human review: source matching was ambiguous or "
+        "unsuccessful, or extraction artifacts prevent reliable page-level verification. "
+        "They are not accepted claims and not rejected as false."
     )
     return source
 
@@ -662,10 +903,13 @@ CSV_FIELDS = [
     "claim_role",
     "attribution",
     "source_match_status",
+    "source_match_method",
+    "source_match_score",
     "validation_status",
     "reason",
     "duplicate_of",
     "claim_index",
+    "category_note",
 ]
 
 
@@ -678,10 +922,13 @@ def _csv_record(item: dict) -> dict:
         "claim_role": item.get("claim_role") or "",
         "attribution": item.get("attribution") or "",
         "source_match_status": item.get("source_match_status") or "not_checked",
+        "source_match_method": item.get("source_match_method") or "",
+        "source_match_score": item.get("source_match_score", ""),
         "validation_status": item.get("validation_status") or "",
         "reason": item.get("reason") or "",
         "duplicate_of": item.get("duplicate_of") or "",
         "claim_index": item.get("claim_index", ""),
+        "category_note": item.get("category_note") or "",
     }
 
 

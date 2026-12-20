@@ -928,6 +928,7 @@ def sync_corpus(
             expected_dimension=dimension,
             embedding_model=model_name,
             require_manifest=True,
+            baseline_index_path=active_path,
         )
         final_index_dir = promotion["index_dir"]
         active_index_dir = promotion["index_dir"]

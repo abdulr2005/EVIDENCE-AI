@@ -595,6 +595,89 @@ def _snapshot_for_pointer(
     }
 
 
+def _light_index_summary(index_dir: Path) -> dict[str, Any]:
+    """Read counts/dimension from an index without full chunk validation.
+
+    Used only to snapshot a trusted, read-only baseline for rollback so the
+    first promotion can always return to the configured index.
+    """
+    summary: dict[str, Any] = {
+        "vector_count": None,
+        "chunk_count": None,
+        "document_count": None,
+        "dimension": None,
+    }
+    index_path = index_dir / "index.faiss"
+    chunks_path = index_dir / "chunks.json"
+    if index_path.is_file():
+        try:
+            import faiss
+
+            index = faiss.read_index(str(index_path))
+            summary["vector_count"] = int(index.ntotal)
+            summary["dimension"] = int(index.d)
+        except Exception:
+            return summary
+    if chunks_path.is_file():
+        try:
+            chunks = json.loads(chunks_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return summary
+        if isinstance(chunks, list):
+            summary["chunk_count"] = len(chunks)
+            summary["document_count"] = len(
+                {
+                    str(chunk.get("doc_id"))
+                    for chunk in chunks
+                    if isinstance(chunk, dict) and str(chunk.get("doc_id") or "").strip()
+                }
+            )
+    return summary
+
+
+def _fallback_baseline_snapshot(
+    pointer: Path,
+    root: Path,
+    baseline_index_path: Any = None,
+) -> dict[str, Any] | None:
+    """Build a rollback snapshot for the configured baseline index.
+
+    When a promotion happens before any pointer exists, there is no active
+    pointer entry to push onto the rollback history. Recording the configured
+    index (``FAISS_INDEX_PATH``, default ``artifacts/faiss_qwen_5000``) as a
+    ``baseline`` snapshot guarantees the first promotion can be rolled back to
+    the original, untouched index. The baseline itself is only read.
+    """
+    value = (
+        baseline_index_path
+        if baseline_index_path is not None
+        else os.getenv("FAISS_INDEX_PATH", DEFAULT_INDEX_PATH)
+    )
+    candidate = _resolve_against(value, root).resolve(strict=False)
+    if not _has_required_index_files(candidate):
+        return None
+    summary = _light_index_summary(candidate)
+    if not summary.get("dimension"):
+        return None
+    return {
+        "version_id": "baseline",
+        "index_path": _relative_index_path(candidate, pointer),
+        "activated_at": utc_now_iso(),
+        "chunk_count": summary.get("chunk_count"),
+        "vector_count": summary.get("vector_count"),
+        "document_count": summary.get("document_count"),
+        "dimension": summary.get("dimension"),
+        "embedding_model": None,
+        "corpus_fingerprint": None,
+        "chunks_sha256": None,
+        "origin": "configured_baseline",
+        "description": (
+            "Original configured index captured automatically so the first "
+            "promotion can be rolled back. Never modified by versioning."
+        ),
+    }
+
+
 def promote_index(
     staged_dir: Any,
     *,
@@ -605,12 +688,16 @@ def promote_index(
     expected_dimension: int | None = None,
     embedding_model: str | None = None,
     require_manifest: bool = False,
+    baseline_index_path: Any = None,
 ) -> dict[str, Any]:
     """Validate a staged index and activate it via the pointer file.
 
     The staged directory is moved into ``versions_dir/<version_id>`` before
     the pointer is updated. The previously active snapshot is pushed onto the
-    rollback history. The baseline index is never modified or deleted.
+    rollback history. When no pointer existed before (the first promotion),
+    the configured baseline index is recorded as a rollback target so the
+    original index can always be restored. The baseline is never modified or
+    deleted.
     """
     root = Path(project_root) if project_root is not None else PROJECT_ROOT
     pointer = resolve_pointer_path(pointer_path, root)
@@ -682,6 +769,17 @@ def promote_index(
     if isinstance(old_active, dict) and old_active.get("version_id"):
         if old_active.get("version_id") != resolved_version_id:
             previous.append(dict(old_active))
+            previous = previous[-MAX_HISTORY_SNAPSHOTS:]
+    else:
+        # First promotion: record the configured baseline as the rollback
+        # target so the original index remains recoverable.
+        baseline_snapshot = _fallback_baseline_snapshot(pointer, root, baseline_index_path)
+        if baseline_snapshot is not None and not any(
+            item.get("version_id") == baseline_snapshot["version_id"]
+            for item in previous
+            if isinstance(item, dict)
+        ):
+            previous.insert(0, baseline_snapshot)
             previous = previous[-MAX_HISTORY_SNAPSHOTS:]
     snapshot = _snapshot_for_pointer(
         resolved_version_id, final_dir, pointer, report, manifest
@@ -940,6 +1038,14 @@ def _build_parser() -> argparse.ArgumentParser:
     promote_parser.add_argument("--expected-dimension", type=int, default=None)
     promote_parser.add_argument("--embedding-model", default=None)
     promote_parser.add_argument("--require-manifest", action="store_true")
+    promote_parser.add_argument(
+        "--baseline-index",
+        default=None,
+        help=(
+            "Configured index captured as the rollback target for a first "
+            "promotion (default: FAISS_INDEX_PATH)."
+        ),
+    )
 
     rollback_parser = subparsers.add_parser(
         "rollback", parents=[common], help="Roll back to the previous validated version."
@@ -1036,6 +1142,7 @@ def main(argv: Iterable[str] | None = None) -> int:
                 expected_dimension=args.expected_dimension,
                 embedding_model=args.embedding_model,
                 require_manifest=args.require_manifest,
+                baseline_index_path=args.baseline_index,
             )
             if args.json:
                 _print_json(

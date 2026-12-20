@@ -24,6 +24,10 @@ unchanged.
   index resolution falls back safely to `FAISS_INDEX_PATH` (or the default
   baseline path). Setting `INDEX_VERSIONING_ENABLED=false` disables pointer
   resolution entirely.
+- The **first** promotion (before any pointer exists) automatically records the
+  configured baseline (`FAISS_INDEX_PATH`, default `artifacts/faiss_qwen_5000`)
+  as a `baseline` rollback target. `rollback` therefore works immediately after
+  the first promotion and restores the untouched original index.
 
 ## Directory layout
 
@@ -73,6 +77,45 @@ index:
    from the same corpus.
 7. Full-archive sync drops documents no longer present in the archive. Subset
    syncs (`--doc-ids` or `--limit`) preserve all unselected indexed documents.
+
+## Adding a single document (incremental ingestion)
+
+`ingestion/add_document.py` adds exactly one new paper — a PDF or a normalized
+article record — to the active corpus without rebuilding the other 5,000
+documents:
+
+1. The PDF is extracted with the existing PyMuPDF pipeline; the document ID is
+   the stable hash-based `pdf-<sha256[:16]>` unless an explicit ID is supplied.
+   DOI is read from the first-page text only when literally present; title
+   falls back to PDF metadata and then the file name; authors/publication year
+   are never fabricated.
+2. The document is chunked with the same token-window chunker and section
+   detection as the archive corpus; `page_start`/`page_end`/`page_number` are
+   attached to each chunk when the chunk text can be located in the extracted
+   pages.
+3. Every other document is carried over with its original vector reconstructed
+   from the active FAISS index. Only the new document's chunks are embedded
+   (bounded batches, resumable checkpoints).
+4. The staged version is written under `index_versions/.staging/<version_id>/`,
+   its manifest records the corpus fingerprints plus an `added_document`
+   section, and validation must pass before promotion.
+5. Promotion uses the same pointer/atomic-activation mechanism as sync, and the
+   first promotion records the baseline rollback target described above.
+
+Re-adding a document with the same ID replaces only that document; chunks whose
+text is unchanged keep their existing vectors. Dry runs write nothing and make
+no embedding calls.
+
+```powershell
+python -m ingestion.add_document --pdf path\\to\\paper.pdf --dry-run
+python -m ingestion.add_document --pdf path\\to\\paper.pdf --promote
+python -m ingestion.add_document --article-json records\\paper.json --promote
+```
+
+The acceptance tool `tools/live_incremental_ingestion_check.py` runs this
+workflow against the real baseline: it verifies 5,000 -> 5,001 documents,
+vector reuse, searchability of both old and new documents, the first-promotion
+rollback, and that a failed upload leaves the active index untouched.
 
 ## Discovery and review queue
 
@@ -207,5 +250,6 @@ Only variable names are documented here; no values or secrets are committed:
 - Old version directories are retained for rollback and are not pruned
   automatically; administrators should remove obsolete local artifacts
   deliberately after confirming rollback is no longer needed.
-- The sync pipeline covers the JSON article archive corpus. PDF OCR/layout
-  handling and claim-verification calibration are separate phases.
+- `add_document` targets local PDFs or normalized article records; it does not
+  download publisher PDFs. Metadata that is not present in the supplied file or
+  record is left empty rather than guessed.

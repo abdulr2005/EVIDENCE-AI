@@ -165,6 +165,21 @@ def render_paper_details():
         return
 
     render_topbar("Paper Details", "Indexed local corpus")
+
+    # Obvious return path that preserves the previous search context. The
+    # explorer keeps its query, results, and selected evidence in session
+    # state, so returning never requires repeating the search.
+    with st.container(key="paper_back_row"):
+        if st.button(
+            "← Back to Search Results",
+            key="paper_back_to_results",
+            help="Return to the Literature Explorer with your query, results, and selected evidence preserved.",
+        ):
+            st.session_state.current_page = "explore_library"
+            return_target = st.session_state.get("paper_return_target") or {}
+            st.session_state.explore_restore_scroll = bool(return_target.get("chunk_id"))
+            st.rerun()
+
     render_breadcrumb(
         [
             ("Research Workspace", False),

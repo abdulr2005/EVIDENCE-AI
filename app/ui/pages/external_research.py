@@ -23,14 +23,38 @@ from app.ui.components.response_renderer import source_card_html
 from research.providers.registry import PROVIDER_DISPLAY_NAMES, normalize_provider_names
 
 
-def _render_disabled_state(provider_labels: list[str]) -> None:
+def _render_disabled_state(settings) -> None:
+    provider_labels = settings.provider_labels()
     render_notice(
         "<strong>External search is disabled.</strong> No external provider is queried "
-        "by default. Set <code>EXTERNAL_SEARCH_ENABLED=true</code> in the runtime "
-        "environment to opt in to metadata and abstract search.",
+        "by default and nothing is sent anywhere until you explicitly enable it. Set "
+        "<code>EXTERNAL_SEARCH_ENABLED=true</code> in the runtime environment to make "
+        "the consent-gated search form available.",
         "warning",
     )
     render_divider()
+    render_section_header("Configuration status")
+    rows = [
+        ("External search", "Disabled (default)"),
+        (
+            "Configured providers",
+            ", ".join(provider_labels) if provider_labels else "None configured",
+        ),
+        ("Max results per query", str(settings.max_results)),
+        ("Request timeout", f"{settings.timeout:g}s"),
+        ("Cache TTL", f"{settings.cache_ttl}s"),
+        ("Contact e-mail", "Configured" if settings.mailto else "Not configured"),
+    ]
+    st.markdown(
+        '<div class="meta-panel"><div class="meta-panel-title">Runtime settings</div>'
+        + "".join(
+            f'<div class="meta-row"><span class="meta-key">{html.escape(name)}</span>'
+            f'<span class="meta-value">{html.escape(value)}</span></div>'
+            for name, value in rows
+        )
+        + "</div>",
+        unsafe_allow_html=True,
+    )
     render_section_header("Available when enabled")
     capabilities = [
         ("OpenAlex", "Bibliographic metadata and abstracts where supplied by OpenAlex."),
@@ -38,6 +62,7 @@ def _render_disabled_state(provider_labels: list[str]) -> None:
         ("Europe PMC", "Life-science metadata and abstracts from Europe PMC."),
         ("Consent routing", "Every external query requires an explicit per-search confirmation."),
         ("No paywall bypass", "Providers return metadata/abstracts only; no publisher PDFs are downloaded."),
+        ("Clear provenance", "External records are labeled as external and never mixed into the local corpus."),
     ]
     st.markdown(
         '<div class="meta-panel"><div class="meta-panel-title">Providers</div>'
@@ -106,7 +131,7 @@ def render_external_research():
             "Search open scholarly metadata providers (OpenAlex, Crossref, Europe PMC) "
             "with explicit consent. Disabled by default.",
         )
-        _render_disabled_state(settings.provider_labels())
+        _render_disabled_state(settings)
         return
 
     render_topbar("External Research", "Metadata search")
@@ -178,9 +203,9 @@ def render_external_research():
         _render_results(result)
 
     st.caption(
-        "To combine external records with local library evidence, enable the external "
-        "scope toggle in the Research Assistant after setting "
-        "EXTERNAL_SEARCH_ENABLED=true."
+        "The Research Assistant searches the local research library first and offers "
+        "an inline external-search choice for the current question when local evidence "
+        "is insufficient. A previous approval never authorizes a later question."
     )
 
 

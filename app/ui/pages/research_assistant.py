@@ -21,6 +21,10 @@ from app.services.document_chat import (
     retrieve_library_context,
     source_record,
 )
+from app.services.local_evidence import (
+    assess_local_evidence_sufficiency,
+    insufficient_local_message,
+)
 from app.services.pdf import extract_uploaded_pdf
 from app.services.response_schema import build_structured_response, detect_language, text_direction
 from app.ui.components.response_renderer import (
@@ -41,6 +45,33 @@ DOCUMENT_PROMPTS = (
     "What limitations did the authors mention?",
     "Which claims need stronger evidence?",
 )
+
+# Consistent, branded chat avatars: a neutral account icon for the user and a
+# single assistant mark shared by every assistant turn in the product.
+CHAT_AVATARS = {
+    "user": ":material/account_circle:",
+    "assistant": ":material/assistant:",
+}
+
+
+def _chat_message(role: str):
+    """Open a chat message with the shared product avatar scheme."""
+    return st.chat_message(role, avatar=CHAT_AVATARS.get(role))
+
+
+def _render_assistant_info(message: dict) -> None:
+    """Render a stored assistant info/limitation turn."""
+    with _chat_message("assistant"):
+        if message.get("info_notice"):
+            st.markdown(
+                f'<div class="ra-external-offer"><div class="ra-external-offer-title">'
+                f"{html.escape(str(message.get('title') or 'Local evidence check'))}</div>"
+                f'<div class="ra-external-offer-copy">'
+                f"{html.escape(str(message.get('content') or ''))}</div></div>",
+                unsafe_allow_html=True,
+            )
+        else:
+            render_assistant_message(message, 0)
 
 
 def _record_activity(description: str) -> None:
@@ -126,7 +157,7 @@ def _adopt_upload(conversation: dict, uploaded_file) -> bool:
     conversation["attachment_token"] = token
     conversation["attachment_nonce"] = int(conversation.get("attachment_nonce", 0)) + 1
     conversation["include_library"] = False
-    conversation["include_external"] = False
+    conversation.pop("pending_external_offer", None)
     if replacing:
         conversation["paper_replaced"] = True
     conversation.pop("pending_question", None)
@@ -231,11 +262,77 @@ def _prepare_evidence(question: str, document: dict | None, include_library: boo
 
 def _render_message(message: dict, index: int) -> None:
     role = message.get("role", "assistant")
-    with st.chat_message(role):
+    if role == "assistant" and message.get("info_notice"):
+        _render_assistant_info(message)
+        return
+    with _chat_message(role):
         if role == "user":
             render_user_message(message)
         else:
             render_assistant_message(message, index)
+
+
+def _clear_stale_offer(conversation: dict, question: str) -> None:
+    offer = conversation.get("pending_external_offer")
+    if not offer:
+        return
+    if str(offer.get("question") or "").strip() != str(question).strip():
+        conversation.pop("pending_external_offer", None)
+        _store_conversation(conversation)
+
+
+def _render_external_offer(
+    conversation: dict,
+    offer: dict,
+    provider_labels: list[str],
+) -> None:
+    """Render the inline, per-question external search choice."""
+    question = str(offer.get("question") or "").strip()
+    providers = ", ".join(provider_labels) or "the configured providers"
+    with _chat_message("assistant"):
+        st.markdown(
+            '<div class="ra-external-offer">'
+            '<div class="ra-external-offer-title">Would you like me to search external '
+            "scholarly sources?</div>"
+            '<div class="ra-external-offer-copy">The local research library did not '
+            "contain enough evidence for this question. Searching sends this question to "
+            f"{html.escape(providers)} and returns bibliographic metadata and abstracts "
+            "only. External records are labeled as external and are never added to the "
+            "local corpus or presented as local full text.</div></div>",
+            unsafe_allow_html=True,
+        )
+    col_yes, col_no = st.columns(2)
+    with col_yes:
+        if st.button(
+            "Yes, Search External Sources",
+            key=f"assistant_external_yes_{conversation['id']}",
+            type="primary",
+            use_container_width=True,
+        ):
+            conversation["external_decision"] = {
+                "question": question,
+                "granted": True,
+                "insufficient_local": True,
+                "decided_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            conversation.pop("pending_external_offer", None)
+            _store_conversation(conversation)
+            st.rerun()
+    with col_no:
+        if st.button(
+            "No, Continue with Local Library Only",
+            key=f"assistant_external_no_{conversation['id']}",
+            use_container_width=True,
+        ):
+            conversation["external_decision"] = {
+                "question": question,
+                "granted": False,
+                "insufficient_local": True,
+                "decided_at": datetime.now().isoformat(timespec="seconds"),
+            }
+            conversation.pop("pending_external_offer", None)
+            _store_conversation(conversation)
+            st.rerun()
 
 
 def _scope_chips_html(
@@ -243,6 +340,7 @@ def _scope_chips_html(
     include_library: bool,
     include_external: bool = False,
     external_provider_labels: list[str] | None = None,
+    external_available: bool = False,
 ) -> str:
     chips = []
     if document:
@@ -260,12 +358,16 @@ def _scope_chips_html(
             )
     else:
         chips.append('<span class="ra-scope-chip active">Local Research Library</span>')
+        provider_text = ", ".join(external_provider_labels or []) or "external providers"
         if include_external:
-            provider_text = ", ".join(external_provider_labels or []) or "external providers"
             chips.append(
                 '<span class="ra-scope-chip active">External metadata · '
                 + html.escape(provider_text)
                 + "</span>"
+            )
+        elif external_available:
+            chips.append(
+                '<span class="ra-scope-chip">External metadata · available on request</span>'
             )
     return (
         '<div class="ra-scope-row">'
@@ -275,15 +377,39 @@ def _scope_chips_html(
     )
 
 
-def _apply_status_event(status, event: dict) -> None:
-    message = str(event.get("message") or "").strip()
-    if not message:
+_STATUS_LABELS = {
+    "retrieve": "Searching the local research library…",
+    "plan": "Planning the evidence search…",
+    "external_search": "Searching external scholarly sources…",
+    "classify": "Checking evidence relevance…",
+    "generate": "Thinking — making your answer better",
+}
+
+
+def _thinking_html(label: str) -> str:
+    """Render the single, compact loading state used during generation."""
+    return (
+        '<div class="ra-thinking" role="status" aria-live="polite">'
+        '<span class="ra-thinking-dots" aria-hidden="true">'
+        "<span></span><span></span><span></span></span>"
+        f'<span class="ra-thinking-message">{html.escape(label)}</span></div>'
+    )
+
+
+def _set_thinking(thinking, label: str) -> None:
+    if thinking is None:
         return
-    status.write(message)
-    if event.get("type") == "error" or event.get("level") == "error":
-        status.update(label="Research request failed", state="error", expanded=True)
-    else:
-        status.update(label=message[:90], state="running", expanded=True)
+    thinking.markdown(_thinking_html(label), unsafe_allow_html=True)
+
+
+def _apply_status_event(thinking, event: dict) -> None:
+    """Track workflow stages behind one coherent, non-stacking loading state."""
+    stage = str(event.get("stage") or "").strip()
+    label = _STATUS_LABELS.get(stage)
+    if label is None:
+        message = str(event.get("message") or "").strip()
+        label = message[:90] if message else "Thinking…"
+    _set_thinking(thinking, label)
 
 
 def _streamed_text(streamed) -> str:
@@ -297,14 +423,14 @@ def _streamed_text(streamed) -> str:
 def _stream_library_answer(
     question: str,
     history: list[dict],
-    status,
+    thinking,
     *,
     use_external_search: bool = False,
 ) -> tuple[str, list[dict]]:
     """Stream a LangGraph workflow answer with real model tokens and sources."""
     from app.services.agent import get_agent, run_research_query_stream
 
-    status.write("Retrieving passages from the local research library...")
+    _set_thinking(thinking, "Thinking…")
     if use_external_search:
         events = iter(
             run_research_query_stream(
@@ -325,7 +451,7 @@ def _stream_library_answer(
                 continue
             kind = event.get("type")
             if kind == "status":
-                _apply_status_event(status, event)
+                _apply_status_event(thinking, event)
             elif kind == "token":
                 text = str(event.get("text") or "")
                 if text:
@@ -346,10 +472,9 @@ def _stream_library_answer(
         raise RuntimeError(holder["error"])
 
     if holder["pending_token"] is not None:
-        status.write("Generating answer tokens from the configured model...")
-        status.update(label="Generating answer...", state="running", expanded=True)
+        _set_thinking(thinking, "Thinking — making your answer better")
 
-    with st.chat_message("assistant"):
+    with _chat_message("assistant"):
         streamed = ""
         if holder["pending_token"] is not None:
             first_token = holder["pending_token"]
@@ -366,7 +491,7 @@ def _stream_library_answer(
                             if text:
                                 yield text
                         elif kind == "status":
-                            _apply_status_event(status, event)
+                            _apply_status_event(thinking, event)
                         elif kind == "error":
                             holder["error"] = str(
                                 event.get("message") or "Research workflow failed."
@@ -399,7 +524,6 @@ def _stream_library_answer(
             )
             for item in (final.get("sources") or [])
         ]
-        status.update(label="Answer ready", state="complete", expanded=False)
         return answer, sources
 
 
@@ -409,27 +533,20 @@ def _stream_document_answer(
     document: dict,
     include_library: bool,
     conversation: dict,
-    status,
+    thinking,
 ) -> tuple[str, list[dict]]:
     """Retrieve uploaded-document context and stream real OpenRouter tokens."""
-    status.write("Retrieving passages from the uploaded paper...")
+    _set_thinking(thinking, "Searching the uploaded paper…")
     doc_hits, library_hits, library_error = _prepare_evidence(
         question, document, include_library
     )
     conversation["document"] = document
     _store_conversation(conversation)
-    status.write(
-        f"Retrieved {len(doc_hits)} uploaded-paper and "
-        f"{len(library_hits)} library passages."
-    )
-    if library_error:
-        status.write("The local library was unavailable; using the uploaded paper only.")
-    status.write("Generating answer from the retrieved passages...")
-    status.update(label="Generating answer...", state="running", expanded=True)
+    _set_thinking(thinking, "Thinking — making your answer better")
 
     holder = {"error": None}
 
-    with st.chat_message("assistant"):
+    with _chat_message("assistant"):
         def token_generator():
             try:
                 for token in generate_answer_stream(
@@ -455,8 +572,146 @@ def _stream_document_answer(
             raise RuntimeError("The model returned an empty response.")
         sources = [source_record(hit, uploaded=True) for hit in doc_hits]
         sources.extend(source_record(hit, uploaded=False) for hit in library_hits)
-        status.update(label="Answer ready", state="complete", expanded=False)
         return answer, sources
+
+
+def _external_availability() -> tuple[bool, list[str]]:
+    """Return whether consent-gated external search is configured and usable."""
+    try:
+        from app.services.scholarly_search import load_external_search_settings
+
+        settings = load_external_search_settings()
+    except Exception:
+        return False, []
+    if not settings.enabled:
+        return False, []
+    return True, settings.provider_labels()
+
+
+def _probe_local_evidence(question: str) -> dict:
+    """Assess local retrieval strength before offering external search."""
+    try:
+        hits = retrieve_library_context(question)
+    except Exception:
+        return {
+            "sufficient": True,
+            "reason": "retrieval_unavailable",
+            "message": "",
+            "top_similarity": None,
+            "passage_count": 0,
+        }
+    return assess_local_evidence_sufficiency(hits)
+
+
+def _store_answer(
+    conversation: dict,
+    question: str,
+    answer: str,
+    sources: list[dict],
+    *,
+    limitations: str | None = None,
+) -> None:
+    structured = build_structured_response(answer, sources)
+    append_message(
+        st.session_state,
+        conversation["id"],
+        "assistant",
+        answer,
+        sources=sources,
+        structured=structured.to_dict(),
+        language=structured.language,
+        limitations=limitations,
+    )
+    _record_activity(question)
+
+
+def _process_library_question(
+    conversation: dict,
+    question: str,
+    *,
+    append_user: bool = True,
+    external_decision: dict | None = None,
+) -> None:
+    """Run one local-first library turn with optional contextual external consent."""
+    history = [
+        message
+        for message in (conversation.get("messages") or [])
+        if not message.get("info_notice")
+    ]
+    if append_user:
+        append_message(
+            st.session_state,
+            conversation["id"],
+            "user",
+            question,
+            language=detect_language(question),
+        )
+        with _chat_message("user"):
+            render_user_message({"role": "user", "content": question})
+
+    external_available, provider_labels = _external_availability()
+    granted = bool(external_decision and external_decision.get("granted"))
+    declined_insufficient = bool(
+        external_decision
+        and not external_decision.get("granted")
+        and external_decision.get("insufficient_local")
+    )
+
+    if external_decision is None and external_available:
+        probe = _probe_local_evidence(question)
+        if not probe.get("sufficient", True):
+            message = str(probe.get("message") or insufficient_local_message())
+            append_message(
+                st.session_state,
+                conversation["id"],
+                "assistant",
+                message,
+                info_notice=True,
+                title="Insufficient local evidence",
+            )
+            conversation["pending_external_offer"] = {
+                "question": question,
+                "message": message,
+                "insufficient_local": True,
+            }
+            _store_conversation(conversation)
+            st.rerun()
+
+    limitation = None
+    if declined_insufficient:
+        limitation = (
+            "External scholarly search was not used for this question. The answer "
+            "is limited to the local research library, which did not contain strong "
+            "evidence for this question."
+        )
+
+    thinking = st.empty()
+    try:
+        answer, sources = _stream_library_answer(
+            question,
+            history,
+            thinking,
+            use_external_search=granted,
+        )
+        _store_answer(conversation, question, answer, sources, limitations=limitation)
+        if granted:
+            conversation["external_last_used"] = {
+                "question": question,
+                "providers": provider_labels,
+            }
+            _store_conversation(conversation)
+    except Exception as exc:
+        thinking.empty()
+        append_message(
+            st.session_state,
+            conversation["id"],
+            "assistant",
+            f"I couldn't complete that research request: {exc}",
+            error=True,
+        )
+    finally:
+        thinking.empty()
+    st.rerun()
 
 
 def _process_question(
@@ -464,8 +719,6 @@ def _process_question(
     question: str,
     document: dict | None,
     include_library: bool,
-    *,
-    include_external: bool = False,
 ) -> None:
     history = list(conversation.get("messages") or [])
     append_message(
@@ -475,41 +728,22 @@ def _process_question(
         question,
         language=detect_language(question),
     )
-    with st.chat_message("user"):
+    with _chat_message("user"):
         render_user_message({"role": "user", "content": question})
 
-    status = st.status("Researching evidence...", expanded=True)
+    thinking = st.empty()
     try:
-        if document is None:
-            answer, sources = _stream_library_answer(
-                question,
-                history,
-                status,
-                use_external_search=bool(include_external),
-            )
-        else:
-            answer, sources = _stream_document_answer(
-                question,
-                history,
-                document,
-                include_library,
-                conversation,
-                status,
-            )
-        structured = build_structured_response(answer, sources)
-        append_message(
-            st.session_state,
-            conversation["id"],
-            "assistant",
-            answer,
-            sources=sources,
-            structured=structured.to_dict(),
-            language=structured.language,
+        answer, sources = _stream_document_answer(
+            question,
+            history,
+            document,
+            include_library,
+            conversation,
+            thinking,
         )
-        _record_activity(question)
+        _store_answer(conversation, question, answer, sources)
     except Exception as exc:
-        status.update(label="Research request failed", state="error", expanded=True)
-        status.write(f"I couldn't complete that research request: {exc}")
+        thinking.empty()
         append_message(
             st.session_state,
             conversation["id"],
@@ -517,6 +751,8 @@ def _process_question(
             f"I couldn't complete that research request: {exc}",
             error=True,
         )
+    finally:
+        thinking.empty()
     st.rerun()
 
 
@@ -556,65 +792,23 @@ def render_research_assistant() -> None:
     conversation = get_active_conversation(st.session_state)
 
     include_library = bool(conversation.get("include_library"))
-    try:
-        from app.services.scholarly_search import load_external_search_settings
-
-        external_settings = load_external_search_settings()
-        external_available = bool(external_settings.enabled)
-        external_labels = external_settings.provider_labels() if external_available else []
-    except Exception:
-        external_available = False
-        external_labels = []
-    external_key = f"assistant_include_external_{conversation['id']}"
-    if external_available and conversation.get("document") is None:
-        include_external = bool(
-            st.session_state.get(
-                external_key,
-                conversation.get("include_external", False),
-            )
-        ) and api_ok
-    else:
-        include_external = False
+    external_available, external_labels = _external_availability()
+    last_external = conversation.get("external_last_used") or {}
+    last_external_labels = list(last_external.get("providers") or []) if last_external else []
+    chip_labels = last_external_labels or (external_labels if external_available else [])
     st.markdown(
         '<div class="ra-page-header">'
         '<div class="ra-eyebrow">Research Assistant</div>'
         '<div class="ra-page-title">Evidence-grounded research workspace</div>'
         '<div class="ra-page-subtitle">Ask the local literature, attach a paper, and inspect every cited source.</div>'
-        f"{_scope_chips_html(conversation.get('document'), include_library, include_external, external_labels)}"
+        f"{_scope_chips_html(conversation.get('document'), include_library, bool(last_external_labels), chip_labels, external_available)}"
         "</div>",
         unsafe_allow_html=True,
     )
     document = _render_active_document(conversation, api_ok)
-
-    if external_available and document is None:
-        external_consent = st.checkbox(
-            "Include external scholarly metadata ("
-            + ", ".join(external_labels)
-            + ")",
-            value=bool(conversation.get("include_external", False)),
-            key=external_key,
-            disabled=not api_ok,
-            help=(
-                "Opt in to sending this question to the selected external metadata "
-                "providers. Results contain metadata/abstracts only and are labeled "
-                "as external sources."
-            ),
-        )
-        include_external = bool(external_consent) and api_ok
-        conversation["include_external"] = bool(external_consent)
-        if external_consent:
-            st.caption(
-                "External search sends your question to "
-                + ", ".join(external_labels)
-                + ". Returned records are metadata or abstracts only and are never "
-                "presented as local full text."
-            )
+    if document is not None and conversation.get("pending_external_offer"):
+        conversation.pop("pending_external_offer", None)
         _store_conversation(conversation)
-    else:
-        include_external = False
-        if not external_available and conversation.get("include_external"):
-            conversation["include_external"] = False
-            _store_conversation(conversation)
 
     messages = list(conversation.get("messages") or [])
     pending = None
@@ -640,6 +834,10 @@ def render_research_assistant() -> None:
                     disabled=not api_ok or bool(document and not document.get("consent")),
                 ):
                     pending = prompt
+
+    pending_offer = conversation.get("pending_external_offer")
+    if pending_offer and document is None and api_ok and external_available:
+        _render_external_offer(conversation, pending_offer, external_labels)
 
     consent_pending = bool(document and not document.get("consent"))
     if consent_pending:
@@ -679,14 +877,18 @@ def render_research_assistant() -> None:
             st.rerun()
         elif api_ok:
             conversation.pop("pending_question", None)
-            _store_conversation(conversation)
-            _process_question(
-                conversation,
-                submitted_text,
-                document,
-                include_library=include_library,
-                include_external=include_external,
-            )
+            if document is None:
+                _clear_stale_offer(conversation, submitted_text)
+                _store_conversation(conversation)
+                _process_library_question(conversation, submitted_text)
+            else:
+                _store_conversation(conversation)
+                _process_question(
+                    conversation,
+                    submitted_text,
+                    document,
+                    include_library=include_library,
+                )
         else:
             st.warning("Configure OpenRouter before sending a research question.")
 
@@ -699,8 +901,22 @@ def render_research_assistant() -> None:
             str(pending_question).strip(),
             document,
             include_library=include_library,
-            include_external=include_external,
         )
+
+    # Consume a per-question external-search decision exactly once. A previous
+    # "Yes" only ever applies to the question it was granted for.
+    decision = conversation.get("external_decision")
+    if decision and document is None and api_ok:
+        conversation.pop("external_decision", None)
+        _store_conversation(conversation)
+        decision_question = str(decision.get("question") or "").strip()
+        if decision_question:
+            _process_library_question(
+                conversation,
+                decision_question,
+                append_user=False,
+                external_decision=decision,
+            )
 
 
 if __name__ == "__main__":

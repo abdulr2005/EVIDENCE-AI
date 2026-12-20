@@ -223,13 +223,20 @@ refuses to touch it, and invalid or missing pointers fall back safely to
 document fingerprints (manifest fast path), reuses embeddings for unchanged chunks,
 embeds only new/changed chunks in bounded batches with resumable checkpoints, stages
 and validates the result, and promotes only on explicit `--promote`. Running the
-same sync twice is a strict no-op. `ingestion/discover_candidates.py` runs saved
+same sync twice is a strict no-op. `ingestion/add_document.py` applies the same
+staging/validation/promotion path to a single PDF or normalized article record:
+the stable `pdf-<sha256>` document ID, page-attributed chunks, full carry-over of
+every other document with reconstructed vectors, and embedding only the new
+document's chunks. The first promotion automatically records the configured
+baseline as a `baseline` rollback target, so rolling back always restores the
+original index. `ingestion/discover_candidates.py` runs saved
 research topics against the scholarly providers and files genuinely new
 metadata/abstract records into a review queue (default
 `artifacts/discovery/candidate_queue.json`) with `pending → approved/rejected`
 review decisions; it never downloads full text, and approved records remain
 discovery records until their full text enters the corpus through the authorized
-archive sync path. See [CORPUS_SYNC.md](CORPUS_SYNC.md) for commands and formats.
+archive sync or single-document ingestion path. See
+[CORPUS_SYNC.md](CORPUS_SYNC.md) for commands and formats.
 
 ## Claim verification and calibration
 
@@ -245,6 +252,12 @@ it checks the checkpoint label map (0 CONTRADICT, 1 SUPPORT, 2 NOINFO), uses evi
 as premise and claim as hypothesis, truncates at 256 tokens, and runs on CUDA when
 available or CPU otherwise. NOINFO is exposed as NEI. Raw fields (`label`,
 `confidence` as maximum softmax, `probabilities`) are always preserved.
+
+Evidence groups are reported as passage counts and unique-paper counts
+(`retrieval.retriever.summarize_passage_group`, grouped by `doc_id` then DOI), for
+example "6 supporting passages from 3 papers". Multiple passages from one paper
+are never presented as independent studies; per-passage NLI labels, excerpts,
+source attribution, and the uncalibrated-softmax disclaimer are retained.
 
 `ml/calibration.py` adds optional temperature scaling behind `CALIBRATION_ENABLED`
 (default false) and `CALIBRATION_ARTIFACT_PATH`. Calibrated fields
@@ -342,8 +355,26 @@ locally, asks for user consent, and calls the OpenRouter-backed
 `app/services/claim_extraction` service. `ingestion.claim_extractor` processes page
 text, validates model-produced candidates and page/source excerpts, tracks failed
 pages and needs-review/rejected candidates, and serializes accepted results for
-JSON/CSV downloads. Source matching establishes traceability to extracted text; it
-does not establish scientific correctness.
+JSON/CSV downloads. One canonical outcome applies per candidate:
+
+- **Accepted** — structural/OCR checks passed and the source excerpt matched the
+  extracted page (exact or high-coverage normalized/fuzzy match). Traceability
+  only; never presented as scientific truth.
+- **Rejected** — a clear structural failure: fragment, unusably short text,
+  invalid structure, placeholder, corrupted notation, or duplicate/prior-work
+  policy.
+- **Needs Review** — source matching was ambiguous or unsuccessful, or extraction
+  artifacts prevent reliable verification. An unmatched excerpt is never treated
+  as evidence that a claim is false.
+
+Category roles include `main_finding`, `supporting_finding`, `background`,
+`hypothesis`, `methods` (study design), `interpretation`, and `limitation`.
+Explicit hypothesis markers (`H1:`, "we hypothesize/predict", …) and explicit
+study-design descriptions are corrected deterministically for author-attributed
+claims; ambiguous text keeps its model-assigned role. The page presents the
+categories as tabs with counts (Overview, Main Findings, Supporting Findings,
+Background, Hypotheses, Methods & Study Design, Interpretations, Limitations,
+Needs Review, Rejected Candidates) and keeps JSON/CSV export.
 
 ## External scholarly search
 
@@ -364,9 +395,20 @@ year filters, caching, per-provider error collection (partial results survive a
 failed provider), and normalization into the shared source-record shape
 (`origin="external_provider"`, `availability` capped at `abstract`).
 `app/services/evidence_fusion.py` then de-duplicates by DOI, provider IDs, and
-normalized title, preserving provenance through every step. The External Research
-page and the Research Assistant both require explicit per-question confirmation
-before contacting providers.
+normalized title, preserving provenance through every step.
+
+Consent is contextual and per-question. The Research Assistant always searches the
+local library first; when the strongest local passage falls below
+`LOCAL_EVIDENCE_MIN_SIMILARITY` (default 0.45) and external search is configured,
+`app/services/local_evidence.py` produces the insufficiency explanation and the UI
+offers an inline choice ("Yes, Search External Sources" / "No, Continue with Local
+Library Only"). Providers are invoked only after an explicit Yes for that exact
+question, the decision is consumed once, a previous Yes never authorizes a later
+question, and a No answer records a visible local-evidence limitation note. The
+standalone External Research page keeps manual searching with its own consent
+checkbox and shows provider/configuration status (including the disabled state).
+External records are labeled as metadata/abstract-only sources in answers and
+source cards and are never presented as local corpus content.
 
 ## Configuration and local assets
 
@@ -407,7 +449,14 @@ The protected 102-test baseline remains intact, and 2.0 adds focused suites:
 |---|---|
 | Structured responses, RTL/LTR, escaping, source cards | `tests/test_response_rendering.py` |
 | Query planner, providers, fusion, external research | `tests/test_external_research.py`, `tests/test_external_research_ui.py` |
+| External consent flow (local-first, per-question, No never queries) | `tests/test_external_research_ui.py` |
 | Corpus sync, versioning, rollback, discovery queue | `tests/test_sync_corpus.py`, `tests/test_discover_candidates.py` |
+| Single-document incremental ingestion and recovery | `tests/test_add_document.py`, `tools/live_incremental_ingestion_check.py` |
+| Source matching, claim status logic, category roles | `tests/test_claim_status_logic.py`, `tests/test_claim_extractor.py` |
+| Claim verification passage/unique-paper counts | `tests/test_claim_verification_counts.py`, `tests/test_retriever_relevance.py` |
+| Library card interaction and Paper Details navigation | `tests/test_library_navigation_ui.py` |
+| Light Mode design tokens and Dark Mode preservation | `tests/test_light_theme.py` |
+| Local evidence sufficiency gate | `tests/test_local_evidence.py` |
 | PDF v2: OCR routing, tables, equations, provenance | `tests/test_pdf_processing_v2.py`, `tests/test_pdf_loader.py` |
 | Calibration artifacts, metrics, guarded fitting | `tests/test_calibration.py` |
 | Session safeguards and settings | `tests/test_session_safety.py` |

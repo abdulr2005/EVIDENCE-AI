@@ -173,3 +173,24 @@ working if the optional custom-component API is unavailable.
   separately and promoted via a pointer.
 - New capabilities are feature-flagged with safe local fallbacks.
 - No secrets, model weights, indexes, datasets, or OCR caches are committed.
+
+## Consolidated QA fixes pass (post-manual testing)
+
+The manual QA pass after Phase 6 produced a second implementation round. The
+same guardrails apply; `main` remains at `4108128` and every change below stays
+on `feature/evidence-ai-2.0`.
+
+| QA finding | Implementation |
+|---|---|
+| Light Mode redesign ("Arctic Research + Titanium Gold") | `app/styles/theme.py`: approved tokens (`#F2F6F9`/`#FFFFFF`/`#243746`/`#668091`/`#DCE5EB`), single brand gold `#D6B77C` as the action color with derived hover tints, gold primary buttons/nav-active rails/tab indicators/checkbox accents/chat send button, all paired with navy text. Dark Mode palette unchanged. |
+| Assistant loading experience and icons | One compact animated three-dot `Thinking…` / `Thinking — making your answer better` state replaces `st.status` multi-line output (`app/ui/pages/research_assistant.py`); every chat turn uses the shared `account_circle` / `assistant` avatar scheme. |
+| Assistant width and directionality | Chat message containers are full width, the 100ch cap is removed, prose keeps a 118ch readable measure while tables/code/cards stretch; existing per-message RTL/LTR rendering is preserved and extended to lists/tables. |
+| Library result cards | Whole card is one accessible click target via a full-card button overlay; a separate `View Paper Details` action opens the detail page; hover/focus/selected states added (`app/ui/pages/explore_library.py`, theme CSS). |
+| Paper Details navigation | `← Back to Search Results` above the tabs plus session-preserved query/results/selection, `paper_return_target`, and a best-effort scroll restore to the selected card. |
+| Claim Verification counting | `summarize_passage_group`/`group_passages_by_document` (doc_id → DOI → chunk) display both passage and unique-paper counts ("6 supporting passages from 3 papers"); per-passage labels, excerpts, confidence, and the uncalibrated-softmax disclaimer remain. |
+| Review My Research categories | Category tabs with counts (Overview, Main Findings, Supporting Findings, Background, Hypotheses, Methods & Study Design, Interpretations, Limitations, Needs Review, Rejected Candidates); JSON/CSV exports preserved; new `hypothesis`/`methods` roles plus narrow deterministic marker corrections (`ingestion/claim_extractor.py`). |
+| Source matching and claim status | Structural failures are Rejected; ambiguous/unsuccessful source matches become Needs Review (never Rejected); normalization folds quotes/dashes/ligatures/soft hyphens and matching adds character-coverage fallback; legacy stored results are migrated in `reconcile_claim_result`; export fields record method/score and category notes. |
+| Contextual external consent | Local-first flow with `app/services/local_evidence.py` sufficiency gate; inline Yes/No offer rendered only when local evidence is weak and external search is configured; decisions are per-question and consumed once; No records a visible limitation note; blanket consent checkbox removed. Standalone External Research page now shows configuration status (enabled/limits/cache) in both states. |
+| Retrieval relevance | Query topic gating in `retrieval/retriever.py`: passages without a query bigram and with too few content terms must stay within `TOPIC_GAP_WITHOUT_MATCH` of the top score, so weakly related papers (e.g. Spatial Transformer for a self-attention question) are dropped while genuinely close semantic matches survive. |
+| Incremental ingestion (one paper) | `ingestion/add_document.py` (PDF or normalized article → stable `pdf-<sha256>` ID, page-attributed chunks, all other documents carried over with reconstructed vectors, only new chunks embedded, staged/validated/promoted), CLI, and acceptance tool. `promote_index` records the configured baseline as a `baseline` rollback target when no pointer exists, so first-promotion rollback always restores the original index. |
+| Tests | New suites: `test_claim_status_logic.py`, `test_add_document.py`, `test_local_evidence.py`, `test_retriever_relevance.py`, `test_claim_verification_counts.py`, `test_library_navigation_ui.py`, `test_light_theme.py`; updated sync/UI tests for the mandated behavior changes; `tools/smoke_test_pages.py` now checks every page in both themes; `tools/live_incremental_ingestion_check.py` runs the real-baseline acceptance + rollback. |

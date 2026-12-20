@@ -15,7 +15,7 @@ from app.services.config import (
 )
 
 
-@st.cache_resource(show_spinner="Initializing research agent...")
+@st.cache_resource(show_spinner=False)
 def get_agent(_predict_fn: Optional[Callable] = None):
     """Create the research graph; the local DeBERTa adapter is the default."""
     load_runtime_config()

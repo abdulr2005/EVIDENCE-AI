@@ -369,6 +369,12 @@ def render_assistant_message(message: dict, turn_index: int = 0) -> None:
     language = message.get("language")
     if language not in {"en", "ar", "mixed"}:
         language = response.language
+    limitations = str(message.get("limitations") or "").strip()
+    if limitations:
+        st.markdown(
+            f'<div class="ra-limitation-note">{escape_text(limitations)}</div>',
+            unsafe_allow_html=True,
+        )
     if message.get("error"):
         direction = text_direction(content, language)
         st.markdown(
