@@ -231,6 +231,10 @@ class EmptyGenerationError(RuntimeError):
     """
 
 
+def _deadline_expired(deadline: Optional[float]) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
+
 def complete_with_bounded_retries(
     operation: Callable[[], Any],
     *,
@@ -239,14 +243,27 @@ def complete_with_bounded_retries(
     on_retry: Optional[Callable[[BaseException, float, int], None]] = None,
     retry_on_empty: bool = False,
     is_empty: Optional[Callable[[Any], bool]] = None,
+    deadline: Optional[float] = None,
 ) -> Any:
-    """Run ``operation`` with bounded retries for transient failures."""
+    """Run ``operation`` with bounded retries for transient failures.
+
+    ``deadline`` (a ``time.monotonic`` value) bounds the total wall-clock time
+    spent retrying: once it expires no further attempt is started, so a slow
+    or empty reasoning-model completion cannot spin indefinitely.
+    """
     attempts = max(1, int(max_attempts))
+    last_result: Optional[Any] = None
     for attempt in range(attempts):
+        if _deadline_expired(deadline):
+            if last_result is not None:
+                return last_result
+            raise TimeoutError("Generation deadline exceeded before a successful completion.")
         try:
             result = operation()
         except Exception as exc:
             if attempt + 1 >= attempts or not is_retryable_generation_error(exc):
+                raise
+            if _deadline_expired(deadline):
                 raise
             delay = retry_delay_seconds(exc, attempt)
             if on_retry is not None:
@@ -256,12 +273,15 @@ def complete_with_bounded_retries(
                     pass
             sleep(delay)
             continue
+        last_result = result
         if (
             retry_on_empty
             and is_empty is not None
             and is_empty(result)
             and attempt + 1 < attempts
         ):
+            if _deadline_expired(deadline):
+                return last_result
             delay = min(BASE_BACKOFF_SECONDS * (2 ** attempt), MAX_RETRY_DELAY_SECONDS)
             if on_retry is not None:
                 try:
@@ -282,6 +302,7 @@ def stream_text_with_bounded_retries(
     sleep: Callable[[float], None] = time.sleep,
     on_retry: Optional[Callable[[BaseException, float, int], None]] = None,
     retry_on_empty: bool = False,
+    deadline: Optional[float] = None,
 ):
     """Yield streamed text; retry the whole stream only before any token.
 
@@ -289,10 +310,17 @@ def stream_text_with_bounded_retries(
     is re-raised for the caller to surface (the partial answer is preserved).
     When ``retry_on_empty`` is set, a stream that completes with zero visible
     tokens is re-requested within the same bounded attempt budget.
+
+    ``deadline`` (a ``time.monotonic`` value) bounds the total wall-clock time
+    spent retrying: once it expires no further stream attempt is started.
     """
     attempts = max(1, int(max_attempts))
     last_error: Optional[BaseException] = None
     for attempt in range(attempts):
+        if _deadline_expired(deadline):
+            if last_error is not None:
+                raise last_error
+            return
         yielded_any = False
         completed = False
         try:
@@ -306,6 +334,8 @@ def stream_text_with_bounded_retries(
             last_error = exc
             if yielded_any or attempt + 1 >= attempts or not is_retryable_generation_error(exc):
                 raise
+            if _deadline_expired(deadline):
+                raise
             delay = retry_delay_seconds(exc, attempt)
             if on_retry is not None:
                 try:
@@ -315,6 +345,8 @@ def stream_text_with_bounded_retries(
             sleep(delay)
             continue
         if completed and not yielded_any and retry_on_empty and attempt + 1 < attempts:
+            if _deadline_expired(deadline):
+                return
             delay = min(BASE_BACKOFF_SECONDS * (2 ** attempt), MAX_RETRY_DELAY_SECONDS)
             if on_retry is not None:
                 try:

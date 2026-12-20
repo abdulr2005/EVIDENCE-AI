@@ -13,6 +13,7 @@ must obtain explicit consent before any of these calls are made.
 from __future__ import annotations
 
 import os
+import time
 from typing import Callable, Iterable, Optional
 
 from openai import OpenAI
@@ -309,6 +310,24 @@ def _generation_params() -> dict:
     return {"temperature": temperature, "max_tokens": max_tokens}
 
 
+def _generation_timeout() -> float:
+    """Per OpenRouter call timeout (seconds). Bounds a stalled/empty stream."""
+    try:
+        value = float(os.getenv("GENERATION_TIMEOUT_SECONDS", "60"))
+    except (TypeError, ValueError):
+        value = 60.0
+    return min(max(value, 10.0), 600.0)
+
+
+def _request_timeout() -> float:
+    """Overall wall-clock budget for one generation request (seconds)."""
+    try:
+        value = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
+    except (TypeError, ValueError):
+        value = 120.0
+    return min(max(value, 10.0), 600.0)
+
+
 def _response_is_empty(response: object) -> bool:
     try:
         choices = getattr(response, "choices", None)
@@ -362,17 +381,26 @@ def generate_answer(
     )
 
     params = _generation_params()
+    timeout = _generation_timeout()
+    deadline = time.monotonic() + _request_timeout()
     try:
         response = complete_with_bounded_retries(
             lambda: client.chat.completions.create(
                 model=model,
                 messages=messages,
                 stream=False,
+                timeout=timeout,
                 **params,
             ),
             retry_on_empty=True,
             is_empty=_response_is_empty,
+            deadline=deadline,
         )
+    except TimeoutError:
+        raise RuntimeError(
+            "The answer generation took too long and was stopped. Please retry "
+            "with a shorter question or switch OPENROUTER_MODEL to the free router."
+        ) from None
     except Exception as exc:
         raise RuntimeError(format_generation_error(exc, model=model)) from exc
     if not response.choices:
@@ -426,6 +454,8 @@ def generate_answer_stream(
     )
 
     params = _generation_params()
+    timeout = _generation_timeout()
+    deadline = time.monotonic() + _request_timeout()
     yielded = False
     try:
         for text in stream_text_with_bounded_retries(
@@ -433,13 +463,20 @@ def generate_answer_stream(
                 model=model,
                 messages=messages,
                 stream=True,
+                timeout=timeout,
                 **params,
             ),
             _chunk_delta_text,
             retry_on_empty=True,
+            deadline=deadline,
         ):
             yielded = True
             yield text
+    except TimeoutError:
+        raise RuntimeError(
+            "The answer generation took too long and was stopped. Please retry "
+            "with a shorter question or switch OPENROUTER_MODEL to the free router."
+        ) from None
     except Exception as exc:
         raise RuntimeError(format_generation_error(exc, model=model)) from exc
     if not yielded:

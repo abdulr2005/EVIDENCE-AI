@@ -1,3 +1,6 @@
+import os
+import time
+
 from agent.state import AgentState
 from retrieval.retriever import search_chunks
 
@@ -260,6 +263,18 @@ def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
                 ),
             }
         )
+        # Emit the retrieved external records as a custom event so the UI can
+        # surface them immediately, independent of whether answer synthesis
+        # later succeeds or fails. Provider searches must never be hidden by a
+        # generation failure.
+        _emit_stream_event(
+            {
+                "type": "external_sources",
+                "stage": "external_search",
+                "message": f"{len(evidence)} external record(s) retrieved.",
+                "sources": evidence,
+            }
+        )
     else:
         _emit_stream_event(
             {
@@ -514,6 +529,28 @@ def _generation_temperature() -> float:
     return min(max(value, 0.0), 2.0)
 
 
+def _generation_timeout() -> float:
+    """Per OpenRouter call timeout (seconds). Bounds a stalled/empty stream."""
+    import os
+
+    try:
+        value = float(os.getenv("GENERATION_TIMEOUT_SECONDS", "60"))
+    except (TypeError, ValueError):
+        value = 60.0
+    return min(max(value, 10.0), 600.0)
+
+
+def _request_timeout() -> float:
+    """Overall wall-clock budget for one generation request (seconds)."""
+    import os
+
+    try:
+        value = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
+    except (TypeError, ValueError):
+        value = 120.0
+    return min(max(value, 10.0), 600.0)
+
+
 def _completion_is_empty(response: object) -> bool:
     """True when a completion carries no visible content (reasoning-only)."""
     try:
@@ -710,6 +747,8 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
 
     max_tokens = _generation_max_tokens()
     temperature = _generation_temperature()
+    timeout = _generation_timeout()
+    deadline = time.monotonic() + _request_timeout()
     report = ""
     if state.get("stream_generation"):
         writer = _stream_writer()
@@ -735,15 +774,29 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     stream=True,
+                    timeout=timeout,
                 ),
                 _delta_text,
                 on_retry=_on_retry,
                 retry_on_empty=True,
+                deadline=deadline,
             ):
                 chunks.append(text)
                 if writer is not None:
                     writer({"type": "token", "text": text})
             report = "".join(chunks)
+        except TimeoutError:
+            partial = "".join(chunks).strip()
+            message = "The answer generation took too long and was stopped. Please retry with a shorter question or switch OPENROUTER_MODEL to the free router."
+            _emit_stream_event(
+                {"type": "error", "stage": "generate", "message": message}
+            )
+            return {
+                "final_report": (partial + "\n\n_(Generation was interrupted: timeout)_").strip()
+                if partial
+                else message,
+                "sources": source_records if partial else [],
+            }
         except Exception as exc:
             message = format_generation_error(exc, model=model)
             partial = "".join(chunks).strip()
@@ -773,12 +826,20 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                     messages=messages,
                     temperature=temperature,
                     max_tokens=max_tokens,
+                    timeout=timeout,
                 ),
                 retry_on_empty=True,
                 is_empty=_completion_is_empty,
+                deadline=deadline,
             )
             choices = getattr(response, "choices", None) or []
             report = choices[0].message.content if choices else ""
+        except TimeoutError:
+            message = "The answer generation took too long and was stopped. Please retry with a shorter question or switch OPENROUTER_MODEL to the free router."
+            _emit_stream_event(
+                {"type": "error", "stage": "generate", "message": message}
+            )
+            return {"final_report": message, "sources": []}
         except Exception as exc:
             message = format_generation_error(exc, model=model)
             _emit_stream_event(

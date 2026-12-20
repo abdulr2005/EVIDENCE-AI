@@ -11,6 +11,7 @@ retrieval.
 from __future__ import annotations
 
 import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -275,9 +276,14 @@ def search_external_sources(
     collected: list[dict] = []
     errors: list[str] = []
     cached_flags: list[bool] = []
-    for provider in instances:
+
+    def _search_provider(provider: ScholarlyProvider) -> tuple[str, list[dict], list[str], list[bool]]:
+        """Search one provider across all plan queries (queries stay sequential per provider)."""
         provider_label = PROVIDER_DISPLAY_NAMES.get(provider.name, provider.name)
         seen_for_provider: set[str] = set()
+        provider_collected: list[dict] = []
+        provider_errors: list[str] = []
+        provider_cached: list[bool] = []
         for query in plan.search_queries:
             try:
                 response = provider.search(
@@ -288,9 +294,9 @@ def search_external_sources(
                     use_cache=use_cache,
                 )
             except Exception as exc:
-                errors.append(f"{provider_label}: {exc}")
+                provider_errors.append(f"{provider_label}: {exc}")
                 continue
-            cached_flags.append(bool(response.cached))
+            provider_cached.append(bool(response.cached))
             for source in response.sources:
                 if not isinstance(source, dict):
                     continue
@@ -305,8 +311,29 @@ def search_external_sources(
                     seen_for_provider.add(identity)
                 normalized = dict(source)
                 normalized.setdefault("origin", "external_provider")
-                normalized.setdefault("availability", "abstract" if normalized.get("excerpt") or normalized.get("text") else "metadata_only")
-                collected.append(normalized)
+                normalized.setdefault(
+                    "availability",
+                    "abstract" if normalized.get("excerpt") or normalized.get("text") else "metadata_only",
+                )
+                provider_collected.append(normalized)
+        return provider_label, provider_collected, provider_errors, provider_cached
+
+    # Providers are contacted concurrently so a slow provider does not stall the
+    # others. Queries within a provider stay sequential to preserve order and to
+    # be polite to each provider's rate limits. Per-provider timeouts and retries
+    # from ProviderConfig are honored by each provider.search call.
+    provider_results: list[tuple[str, list[dict], list[str], list[bool]]] = []
+    if instances:
+        max_workers = min(len(instances), 8)
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futures = [pool.submit(_search_provider, provider) for provider in instances]
+            for future in futures:
+                provider_results.append(future.result())
+
+    for _provider_label, provider_collected, provider_errors, provider_cached in provider_results:
+        errors.extend(provider_errors)
+        cached_flags.extend(provider_cached)
+        collected.extend(provider_collected)
 
     fused = external_sources_only(collected)
     return {

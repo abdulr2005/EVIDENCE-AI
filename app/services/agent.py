@@ -95,12 +95,14 @@ def run_research_query_stream(
     history: Optional[list[dict]] = None,
     use_external_search: bool = False,
     structured_output: Optional[bool] = None,
+    external_evidence: Optional[list[dict]] = None,
 ):
     """Stream a research query through the LangGraph workflow.
 
     Yields workflow events as dictionaries:
       - {"type": "status", "stage": ..., "message": ...}
       - {"type": "token", "text": ...} for real model output chunks
+      - {"type": "external_sources", "sources": [...]} for retrieved external records
       - {"type": "error", "stage": ..., "message": ...}
       - {"type": "update", "node": ..., "keys": [...]}
       - {"type": "final", "result": {...}} once the graph completes
@@ -124,6 +126,8 @@ def run_research_query_stream(
         initial_state["use_external_search"] = True
     if structured_output:
         initial_state["structured_output"] = True
+    if external_evidence:
+        initial_state["external_evidence"] = external_evidence
 
     def _events():
         accumulated: dict = {}
