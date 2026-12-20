@@ -1,7 +1,7 @@
 # EVIDENCE-AI 2.0 — Consolidated QA Fixes Implementation Report
 
 Branch: `feature/evidence-ai-2.0` · Baseline: `main` @ `4108128` (untouched)
-Final commit on the feature branch: `{{COMMIT}}`
+Implementation commit on the feature branch: `75bbfb5317fbdde50f4e5b86411732a1a8aacd05` (`fix(qa): consolidated 2.0 manual-testing fixes…`)
 Full test suite: **262 passed** (`python -m pytest -q`)
 
 ## 1. Summary of implemented fixes
@@ -119,6 +119,7 @@ Executed with `tools/live_incremental_ingestion_check.py`; report: `artifacts/in
 ## 11. Git state
 
 - Branch: `feature/evidence-ai-2.0`
-- Final commit: `{{COMMIT}}`
+- Implementation commit: `75bbfb5317fbdde50f4e5b86411732a1a8aacd05`; this documentation-only commit records that hash.
 - `main` remains at `4108128` (not merged, not rewritten).
 - `artifacts/faiss_qwen_5000` preserved and verified untouched across promotion/rollback.
+- Generated indexes/pointer/report files live under the ignored `artifacts/` directory and are not committed.
