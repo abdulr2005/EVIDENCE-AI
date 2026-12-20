@@ -32,6 +32,7 @@ from app.services.research_trace import BUILD_MARKER, trace_event
 from app.services.response_schema import build_structured_response, detect_language, text_direction
 from app.ui.components.response_renderer import (
     render_assistant_message,
+    render_sources_panel,
     render_user_message,
 )
 
@@ -99,6 +100,16 @@ def _render_assistant_info(message: dict) -> None:
                 f"{html.escape(str(message.get('content') or ''))}</div></div>",
                 unsafe_allow_html=True,
             )
+            # Preserve and display the weak local passages that were retrieved so
+            # useful contextual findings are not discarded. They are labeled as
+            # limited coverage and are never presented as direct support.
+            local_sources = list(message.get("sources") or [])
+            if local_sources:
+                render_sources_panel(
+                    local_sources,
+                    0,
+                    label="Local passages retrieved (limited coverage)",
+                )
         else:
             render_assistant_message(message, 0)
 
@@ -694,7 +705,8 @@ def _probe_local_evidence(question: str, request_id: str | None = None) -> dict:
         request_id=request_id,
         hit_count=len(hits),
     )
-    result = assess_local_evidence_sufficiency(hits)
+    result = assess_local_evidence_sufficiency(hits, question=question)
+    result["hits"] = hits
     trace_event(
         "sufficiency_evaluated",
         request_id=request_id,
@@ -702,6 +714,8 @@ def _probe_local_evidence(question: str, request_id: str | None = None) -> dict:
         reason=str(result.get("reason") or ""),
         top_similarity=result.get("top_similarity"),
         passage_count=result.get("passage_count"),
+        coverage=result.get("coverage"),
+        uncovered_terms=list(result.get("uncovered_terms") or [])[:15],
     )
     return result
 
@@ -1128,16 +1142,27 @@ def _process_library_question(
                 conversation["request_state"] = "local_evidence_insufficient"
                 _store_conversation(conversation)
                 message_text = str(probe.get("message") or insufficient_local_message())
+                # Preserve the weak local passages that were retrieved so
+                # contextual local findings are retained and visible, clearly
+                # labeled as limited coverage.
+                local_cards = [
+                    source_record(hit, uploaded=False)
+                    for hit in (probe.get("hits") or [])
+                    if isinstance(hit, dict)
+                ]
                 notice = append_message(
                     st.session_state,
                     conversation["id"],
                     "assistant",
                     message_text,
+                    sources=local_cards,
                     info_notice=True,
                     title="Insufficient local evidence",
                 )
                 notice["request_id"] = request_id
                 notice["notice_kind"] = "insufficient_local"
+                notice["uncovered_terms"] = list(probe.get("uncovered_terms") or [])
+                notice["coverage"] = probe.get("coverage")
                 conversation["pending_external_offer"] = {
                     "question": question,
                     "request_id": request_id,

@@ -1,6 +1,7 @@
 """Tests for the local evidence sufficiency gate used before external consent."""
 
 from app.services.local_evidence import (
+    DEFAULT_COVERAGE_THRESHOLD,
     DEFAULT_MIN_LOCAL_SIMILARITY,
     INSUFFICIENT_LOCAL_MESSAGE,
     assess_local_evidence_sufficiency,
@@ -71,3 +72,76 @@ def test_env_override_is_bounded(monkeypatch):
     assert get_min_local_similarity() == 1.0
     monkeypatch.setenv("LOCAL_EVIDENCE_MIN_SIMILARITY", "0.6")
     assert get_min_local_similarity() == 0.6
+
+
+NEONATAL_QUESTION = (
+    "What are the latest research advances in federated continual learning for "
+    "neonatal seizure detection using amplitude-integrated EEG across multiple "
+    "neonatal intensive care units? Analyze approaches to handling "
+    "hospital-specific data distribution shifts, limited labeled samples, "
+    "privacy constraints, and model personalization. Identify experimental "
+    "evidence and unresolved research gaps."
+)
+
+
+def test_high_similarity_without_dimension_coverage_is_insufficient():
+    # A general neonatal EEG passage is semantically close but covers none of
+    # the requested federated/continual/privacy/personalization dimensions.
+    passages = [
+        passage(
+            "Automated neonatal seizure detection with amplitude-integrated EEG "
+            "in the neonatal intensive care unit. Conventional EEG monitoring is "
+            "used for detection of neonatal seizures.",
+            0.544,
+        ),
+        passage(
+            "Case definition and guidelines for neonatal encephalopathy data collection.",
+            0.509,
+            doc_id="D2",
+        ),
+    ]
+    result = assess_local_evidence_sufficiency(passages, question=NEONATAL_QUESTION)
+    assert result["sufficient"] is False
+    assert result["reason"] == "requested_dimensions_uncovered"
+    assert result["message"] == INSUFFICIENT_LOCAL_MESSAGE
+    assert result["coverage"] < DEFAULT_COVERAGE_THRESHOLD
+    assert "federated" in result["uncovered_terms"]
+    assert "personalization" in result["uncovered_terms"]
+
+
+def test_multi_part_question_with_full_coverage_stays_sufficient():
+    question = (
+        "How are neonatal seizures detected using amplitude integrated EEG in "
+        "neonatal intensive care units?"
+    )
+    passages = [
+        passage(
+            "Neonatal seizures are detected using amplitude integrated EEG in "
+            "neonatal intensive care units across the region.",
+            0.82,
+        ),
+    ]
+    result = assess_local_evidence_sufficiency(passages, question=question)
+    assert result["sufficient"] is True
+    assert result["reason"] == "strongest_passage_above_floor"
+    assert result["coverage"] >= DEFAULT_COVERAGE_THRESHOLD
+
+
+def test_short_question_is_not_subject_to_coverage_gate():
+    # Fewer than MIN_TERMS_FOR_COVERAGE_GATE key terms: similarity decides alone.
+    result = assess_local_evidence_sufficiency(
+        [passage("A loosely related note about water.", 0.8)],
+        question="Water boiling point?",
+    )
+    assert result["sufficient"] is True
+    assert len(result["key_terms"]) < 8
+
+
+def test_coverage_gate_never_upgrades_insufficient_similarity():
+    result = assess_local_evidence_sufficiency(
+        [passage("Neonatal seizures detected with amplitude integrated EEG.", 0.2)],
+        question=NEONATAL_QUESTION,
+    )
+    assert result["sufficient"] is False
+    assert result["reason"] == "strongest_passage_below_floor"
+

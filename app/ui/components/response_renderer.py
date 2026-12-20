@@ -325,17 +325,24 @@ def sources_to_html(sources: Iterable[Any]) -> str:
 
 
 def render_sources_panel(
-    sources: Iterable[Any], turn_index: int = 0, *, expanded: bool = False
+    sources: Iterable[Any],
+    turn_index: int = 0,
+    *,
+    expanded: bool = False,
+    label: str | None = None,
 ) -> None:
     """Render the collapsible source cards for an assistant turn.
 
     External records fetched before synthesis pass ``expanded=True`` so the
     retrieved records are visibly displayed before any model call begins.
+    ``label`` overrides the default "Sources (N)" heading (for example to mark
+    weak local passages retrieved before an external-search offer).
     """
     source_list = list(sources or [])
     if not source_list:
         return
-    with st.expander(f"Sources ({len(source_list)})", expanded=expanded):
+    title = f"{label} ({len(source_list)})" if label else f"Sources ({len(source_list)})"
+    with st.expander(title, expanded=expanded):
         st.markdown(sources_to_html(source_list), unsafe_allow_html=True)
 
 
