@@ -17,10 +17,10 @@ DEFAULT_MIN_LOCAL_SIMILARITY = 0.45
 MIN_LOCAL_PASSAGES_WITHOUT_SCORES = 2
 
 INSUFFICIENT_LOCAL_MESSAGE = (
-    "The local research library does not contain enough evidence to provide a "
-    "sufficiently supported answer to this question. Retrieved local passages "
-    "were weak or absent, so an evidence-grounded answer would rely on loosely "
-    "related material. This does not mean the research does not exist; it only "
+    "Your local research library does not contain enough relevant evidence to "
+    "answer this question reliably. Retrieved local passages were weak or "
+    "absent, so an evidence-grounded answer would rely on loosely related "
+    "material. This does not mean the research does not exist; it only "
     "reflects the indexed local corpus."
 )
 

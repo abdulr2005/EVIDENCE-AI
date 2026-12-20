@@ -821,6 +821,14 @@ def _retrieve_external_phase(
     from agent.nodes import external_source_to_evidence
 
     evidence = [external_source_to_evidence(item) for item in sources]
+    # Rank retrieved records by relevance to the actual question so the most
+    # pertinent records appear first, without dropping any provider result.
+    try:
+        from app.services.evidence_fusion import rank_external_sources
+
+        evidence = rank_external_sources(evidence, question)
+    except Exception:
+        pass
     providers = _external_provider_labels(evidence) or [
         str(item) for item in (result.get("providers") or provider_labels)
     ]
@@ -864,6 +872,7 @@ def _retrieve_external_phase(
             "request_id": request_id,
             "providers": providers,
         }
+        conversation["request_state"] = "external_results_available"
         _store_conversation(conversation)
         trace_event(
             "external_results_persisted",
@@ -890,6 +899,7 @@ def _retrieve_external_phase(
         message["external_records"] = True
         message["external_search_empty"] = True
         message["request_id"] = request_id
+        conversation["request_state"] = "provider_error"
         _store_conversation(conversation)
         trace_event(
             "external_results_persisted",
@@ -944,6 +954,8 @@ def _synthesize_with_cached_external(
     )
     thinking = st.empty()
     try:
+        conversation["request_state"] = "synthesis_running"
+        _store_conversation(conversation)
         answer, sources, _external_sources, error = _stream_library_answer(
             question,
             history,
@@ -967,6 +979,8 @@ def _synthesize_with_cached_external(
                 external_evidence,
                 error,
             )
+            conversation["request_state"] = "synthesis_error"
+            conversation.pop("processing_request_id", None)
             thinking.empty()
             _store_conversation(conversation)
             st.rerun()
@@ -979,6 +993,8 @@ def _synthesize_with_cached_external(
             "question": question,
             "providers": providers,
         }
+        conversation["request_state"] = "completed"
+        conversation.pop("processing_request_id", None)
         _store_conversation(conversation)
         trace_event(
             "answer_persisted",
@@ -994,6 +1010,8 @@ def _synthesize_with_cached_external(
             phase="external_synthesis",
             error_type=type(exc).__name__,
         )
+        conversation["request_state"] = "synthesis_error"
+        conversation.pop("processing_request_id", None)
         append_message(
             st.session_state,
             conversation["id"],
@@ -1016,6 +1034,16 @@ def _process_library_question(
 ) -> None:
     """Run one local-first library turn with optional contextual external consent."""
     request_id = _request_id(question)
+
+    # Submission lock: prevent duplicate simultaneous processing of one request.
+    processing = conversation.get("processing_request_id")
+    if processing and str(processing) == str(request_id):
+        return
+    conversation["processing_request_id"] = request_id
+    conversation["request_state"] = "submitted"
+    conversation["request_id"] = request_id
+    _store_conversation(conversation)
+
     history = [
         message
         for message in (conversation.get("messages") or [])
@@ -1062,9 +1090,12 @@ def _process_library_question(
                     list(cache_entry.get("sources") or [])
                 ),
             }
+            conversation["request_state"] = "external_results_available"
             _store_conversation(conversation)
             st.rerun()
             return
+        conversation["request_state"] = "external_search_running"
+        _store_conversation(conversation)
         _retrieve_external_phase(
             conversation,
             question,
@@ -1091,7 +1122,11 @@ def _process_library_question(
                 conversation.pop("pending_external_offer", None)
                 _store_conversation(conversation)
             probe = _probe_local_evidence(question, request_id=request_id)
+            conversation["request_state"] = "local_search_complete"
+            _store_conversation(conversation)
             if not probe.get("sufficient", True):
+                conversation["request_state"] = "local_evidence_insufficient"
+                _store_conversation(conversation)
                 message_text = str(probe.get("message") or insufficient_local_message())
                 notice = append_message(
                     st.session_state,
@@ -1109,6 +1144,11 @@ def _process_library_question(
                     "message": message_text,
                     "insufficient_local": True,
                 }
+                conversation["request_state"] = "awaiting_external_consent"
+                # Clear the submission lock: we are waiting for user input, not
+                # actively processing. The Yes/No decision path re-enters this
+                # function with external_decision set.
+                conversation.pop("processing_request_id", None)
                 _store_conversation(conversation)
                 trace_event(
                     "insufficient_message_persisted",
@@ -1142,6 +1182,8 @@ def _process_library_question(
 
     thinking = st.empty()
     try:
+        conversation["request_state"] = "local_only" if declined_insufficient else "synthesis_running"
+        _store_conversation(conversation)
         trace_event(
             "generation_requested",
             request_id=request_id,
@@ -1161,6 +1203,8 @@ def _process_library_question(
         if error:
             # Local-only generation failed.
             thinking.empty()
+            conversation["request_state"] = "synthesis_error"
+            conversation.pop("processing_request_id", None)
             append_message(
                 st.session_state,
                 conversation["id"],
@@ -1176,6 +1220,8 @@ def _process_library_question(
         processed = set(conversation.get("processed_request_ids") or [])
         processed.add(request_id)
         conversation["processed_request_ids"] = sorted(processed)
+        conversation["request_state"] = "completed"
+        conversation.pop("processing_request_id", None)
         _store_conversation(conversation)
         trace_event(
             "answer_persisted",
@@ -1187,6 +1233,8 @@ def _process_library_question(
         )
     except Exception as exc:
         thinking.empty()
+        conversation["request_state"] = "synthesis_error"
+        conversation.pop("processing_request_id", None)
         append_message(
             st.session_state,
             conversation["id"],
@@ -1286,6 +1334,8 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
     )
     thinking = st.empty()
     try:
+        conversation["request_state"] = "synthesis_running"
+        _store_conversation(conversation)
         answer, sources, _external_sources, error = _stream_library_answer(
             question,
             history,
@@ -1302,6 +1352,8 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
                 phase="retry_synthesis",
                 error=error,
             )
+            conversation["request_state"] = "synthesis_error"
+            conversation.pop("processing_request_id", None)
             thinking.empty()
             append_message(
                 st.session_state,
@@ -1325,6 +1377,8 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
             "question": question,
             "providers": providers,
         }
+        conversation["request_state"] = "completed"
+        conversation.pop("processing_request_id", None)
         _store_conversation(conversation)
         trace_event(
             "answer_persisted",
@@ -1343,6 +1397,8 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
             phase="retry_synthesis",
             error_type=type(exc).__name__,
         )
+        conversation["request_state"] = "synthesis_error"
+        conversation.pop("processing_request_id", None)
         thinking.empty()
         append_message(
             st.session_state,
@@ -1571,9 +1627,10 @@ def render_research_assistant() -> None:
             if document is None:
                 _clear_stale_offer(conversation, submitted_text)
                 _store_conversation(conversation)
-                trace_event(
+                _trace_once(
+                    f"question_submitted:{conversation['id']}",
                     "question_submitted",
-                    request_id=_request_id(submitted_text),
+                    _request_id(submitted_text),
                     conversation_id=conversation["id"],
                     question_length=len(submitted_text),
                     document_attached=False,

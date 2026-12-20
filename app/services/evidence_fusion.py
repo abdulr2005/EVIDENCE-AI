@@ -215,5 +215,55 @@ __all__ = [
     "fuse_sources",
     "normalize_doi_key",
     "normalize_title_key",
+    "rank_external_sources",
     "source_identity_keys",
 ]
+
+
+def rank_external_sources(
+    sources: list[dict], question: str
+) -> list[dict]:
+    """Rank external records by relevance to the question.
+
+    Scoring combines keyword overlap between the question and the record's
+    title/abstract/venue with an availability boost (full text > abstract >
+    metadata-only) and a recency boost for recent publication years.
+    Records are not filtered out -- only reordered -- so no provider result
+    is silently dropped.
+    """
+    if not sources:
+        return []
+    query_terms = {
+        term
+        for term in re.findall(r"[a-z0-9\u0600-\u06FF]{3,}", str(question).lower())
+        if len(term) >= 3
+    }
+    if not query_terms:
+        return list(sources)
+
+    availability_boost = {
+        "full_text": 3.0,
+        "abstract": 2.0,
+        "metadata_only": 1.0,
+    }
+
+    def _score(item: dict) -> float:
+        title = str(item.get("title") or "")
+        text = str(item.get("excerpt") or item.get("abstract") or item.get("text") or "")
+        venue = str(item.get("venue") or "")
+        blob = " ".join([title, text, venue]).lower()
+        blob_terms = set(re.findall(r"[a-z0-9\u0600-\u06FF]{3,}", blob))
+        overlap = len(query_terms & blob_terms)
+        overlap_score = overlap / max(len(query_terms), 1)
+        availability = str(item.get("availability") or "metadata_only")
+        avail_score = availability_boost.get(availability, 1.0) / 3.0
+        year = item.get("publication_year") or item.get("year")
+        try:
+            year_int = int(year)
+        except (TypeError, ValueError):
+            year_int = 0
+        recency_score = min(max((year_int - 2000) / 30.0, 0.0), 1.0) * 0.5
+        return overlap_score * 2.0 + avail_score + recency_score
+
+    return sorted(sources, key=_score, reverse=True)
+
