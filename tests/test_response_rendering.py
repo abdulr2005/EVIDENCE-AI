@@ -415,6 +415,11 @@ import app.services.agent as agent_service
 components.render_sidebar_status = lambda: None
 assistant.is_api_configured = lambda: True
 agent_service.get_agent = lambda: "mock-graph"
+from app.services.scholarly_search import ExternalSearchSettings
+import app.services.scholarly_search as scholarly_search
+scholarly_search.load_external_search_settings = lambda: ExternalSearchSettings(
+    enabled=False, providers=()
+)
 
 def mock_stream(agent, question, history=None, intent="research"):
     def event_gen():

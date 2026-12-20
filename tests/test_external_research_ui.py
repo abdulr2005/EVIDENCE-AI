@@ -124,6 +124,38 @@ assistant.is_api_configured = lambda: True
 agent_service.get_agent = lambda: "mock-graph"
 st.session_state.setdefault("mock_calls", [])
 
+EXTERNAL_RESULTS = {
+    "enabled": True,
+    "providers": ["OpenAlex"],
+    "queries": ["external"],
+    "cached": False,
+    "errors": [],
+    "sources": [{
+        "title": "External <script>alert(1)</script> paper",
+        "authors": ["Researcher"],
+        "year": 2025,
+        "venue": "Journal X",
+        "doi": "10.1000/ext",
+        "url": "https://example.org/ext",
+        "excerpt": "External abstract.",
+        "origin": "external_provider",
+        "availability": "abstract",
+        "provider": "openalex",
+        "providers": ["openalex"],
+        "provider_ids": {"openalex": "W9"},
+        "retrieved_at": "2026-01-01T00:00:00+00:00"
+    }],
+}
+
+import app.services.scholarly_search as scholarly_search
+def mock_external_search(question, **kwargs):
+    st.session_state["mock_calls"].append(
+        {"kind": "provider_search", "question": question}
+    )
+    return dict(EXTERNAL_RESULTS)
+
+scholarly_search.search_external_sources = mock_external_search
+
 def mock_probe(question):
     # The local library only has a weak, loosely related passage.
     return [
@@ -136,9 +168,12 @@ def mock_probe(question):
 
 assistant.retrieve_library_context = mock_probe
 
-def mock_stream(agent, question, history=None, intent="research", use_external_search=False):
+def mock_stream(agent, question, history=None, intent="research", use_external_search=False, **kwargs):
+    external_evidence = list(kwargs.get("external_evidence") or [])
     st.session_state["mock_calls"].append(
-        {"question": question, "use_external_search": use_external_search}
+        {"kind": "generation", "question": question,
+         "use_external_search": use_external_search,
+         "external_evidence_count": len(external_evidence)}
     )
     def event_gen():
         yield {"type": "status", "stage": "retrieve", "message": "Retrieving passages..."}
@@ -151,16 +186,7 @@ def mock_stream(agent, question, history=None, intent="research", use_external_s
                 "availability": "full_text"
             }
         ]
-        if use_external_search:
-            sources.append({
-                "doc_id": "openalex:W9", "title": "External <script>alert(1)</script> paper",
-                "publication_year": 2025, "chunk_id": "openalex:W9:abstract",
-                "section": "External abstract", "excerpt": "External abstract.",
-                "doi": "10.1000/ext", "url": "https://example.org/ext",
-                "origin": "external_provider", "availability": "abstract",
-                "provider": "OpenAlex", "providers": ["OpenAlex"],
-                "retrieved_at": "2026-01-01T00:00:00+00:00"
-            })
+        sources.extend(dict(item) for item in external_evidence)
         yield {"type": "final", "result": {
             "final_report": "Answer for " + question, "sources": sources
         }}
@@ -211,9 +237,15 @@ assistant.render_research_assistant()
     # Approving external search applies only to this question.
     next(button for button in app.button if button.key == yes_key).click().run()
     assert not app.exception
-    assert [
-        call["use_external_search"] for call in app.session_state["mock_calls"]
-    ] == [False, True]
+    calls = app.session_state["mock_calls"]
+    assert [call["kind"] for call in calls] == [
+        "generation",
+        "provider_search",
+        "generation",
+    ]
+    assert calls[1]["question"] == "A second climate question?"
+    assert calls[2]["use_external_search"] is False
+    assert calls[2]["external_evidence_count"] == 1
     conversation = next(
         item
         for item in app.session_state["workspace_conversations"]
@@ -234,7 +266,7 @@ assistant.render_research_assistant()
     # A later question still requires its own consent: no silent external run.
     app.chat_input[0].set_value("A third climate question?").run()
     assert not app.exception
-    assert len(app.session_state["mock_calls"]) == 2
+    assert len(app.session_state["mock_calls"]) == 3
     rendered = "\n".join(item.value for item in app.markdown)
     assert "Would you like me to search external scholarly sources?" in rendered
 

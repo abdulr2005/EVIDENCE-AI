@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import os
 from datetime import datetime
 from typing import Optional
 
@@ -27,6 +28,7 @@ from app.services.local_evidence import (
     insufficient_local_message,
 )
 from app.services.pdf import extract_uploaded_pdf
+from app.services.research_trace import BUILD_MARKER, trace_event
 from app.services.response_schema import build_structured_response, detect_language, text_direction
 from app.ui.components.response_renderer import (
     render_assistant_message,
@@ -42,6 +44,22 @@ def _request_id(question: str) -> str:
     cannot duplicate or cross-link request components.
     """
     return hashlib.sha256(str(question).strip().encode("utf-8")).hexdigest()[:16]
+
+
+def _trace_once(key: str, event: str, request_id: str | None = None, **fields) -> None:
+    """Emit one trace event per session key (drops duplicate rerun renders)."""
+    token = f"{key}:{request_id or ''}"
+    try:
+        seen = st.session_state.get("_research_trace_once")
+        if not isinstance(seen, set):
+            seen = set()
+        if token in seen:
+            return
+        seen.add(token)
+        st.session_state["_research_trace_once"] = seen
+    except Exception:
+        pass
+    trace_event(event, request_id=request_id, **fields)
 
 
 SUGGESTED_PROMPTS = (
@@ -299,7 +317,14 @@ def _render_external_offer(
 ) -> None:
     """Render the inline, per-question external search choice."""
     question = str(offer.get("question") or "").strip()
+    request_id = str(offer.get("request_id") or _request_id(question))
     providers = ", ".join(provider_labels) or "the configured providers"
+    _trace_once(
+        f"consent_prompt_displayed:{conversation['id']}",
+        "consent_prompt_displayed",
+        request_id,
+        providers=list(provider_labels),
+    )
     with _chat_message("assistant"):
         st.markdown(
             '<div class="ra-external-offer">'
@@ -320,8 +345,15 @@ def _render_external_offer(
             type="primary",
             use_container_width=True,
         ):
+            trace_event(
+                "consent_decision",
+                request_id=request_id,
+                granted=True,
+                question_length=len(question),
+            )
             conversation["external_decision"] = {
                 "question": question,
+                "request_id": request_id,
                 "granted": True,
                 "insufficient_local": True,
                 "decided_at": datetime.now().isoformat(timespec="seconds"),
@@ -335,8 +367,15 @@ def _render_external_offer(
             key=f"assistant_external_no_{conversation['id']}",
             use_container_width=True,
         ):
+            trace_event(
+                "consent_decision",
+                request_id=request_id,
+                granted=False,
+                question_length=len(question),
+            )
             conversation["external_decision"] = {
                 "question": question,
+                "request_id": request_id,
                 "granted": False,
                 "insufficient_local": True,
                 "decided_at": datetime.now().isoformat(timespec="seconds"),
@@ -452,18 +491,23 @@ def _stream_library_answer(
 
     _set_thinking(thinking, "Thinking…")
     if use_external_search:
+        external_kwargs: dict = {"use_external_search": True}
+        if request_id:
+            external_kwargs["request_id"] = request_id
         events = iter(
             run_research_query_stream(
                 get_agent(),
                 question,
                 history=history,
-                use_external_search=True,
+                **external_kwargs,
             )
         )
     else:
         call_kwargs: dict = {}
         if external_evidence:
             call_kwargs["external_evidence"] = external_evidence
+            if request_id:
+                call_kwargs["request_id"] = request_id
         events = iter(run_research_query_stream(get_agent(), question, history=history, **call_kwargs))
     holder = {"final": {}, "error": None, "pending_token": None, "external_sources": []}
 
@@ -522,6 +566,8 @@ def _stream_library_answer(
                                 yield text
                         elif kind == "status":
                             _apply_status_event(thinking, event)
+                        elif kind == "external_sources":
+                            holder["external_sources"] = list(event.get("sources") or [])
                         elif kind == "error":
                             holder["error"] = str(
                                 event.get("message") or "Research workflow failed."
@@ -621,11 +667,21 @@ def _external_availability() -> tuple[bool, list[str]]:
     return True, settings.provider_labels()
 
 
-def _probe_local_evidence(question: str) -> dict:
+def _probe_local_evidence(question: str, request_id: str | None = None) -> dict:
     """Assess local retrieval strength before offering external search."""
+    trace_event(
+        "local_retrieval_started",
+        request_id=request_id,
+        question_length=len(question),
+    )
     try:
         hits = retrieve_library_context(question)
-    except Exception:
+    except Exception as exc:
+        trace_event(
+            "local_retrieval_failed",
+            request_id=request_id,
+            error_type=type(exc).__name__,
+        )
         return {
             "sufficient": True,
             "reason": "retrieval_unavailable",
@@ -633,7 +689,21 @@ def _probe_local_evidence(question: str) -> dict:
             "top_similarity": None,
             "passage_count": 0,
         }
-    return assess_local_evidence_sufficiency(hits)
+    trace_event(
+        "local_retrieval_completed",
+        request_id=request_id,
+        hit_count=len(hits),
+    )
+    result = assess_local_evidence_sufficiency(hits)
+    trace_event(
+        "sufficiency_evaluated",
+        request_id=request_id,
+        sufficient=bool(result.get("sufficient")),
+        reason=str(result.get("reason") or ""),
+        top_similarity=result.get("top_similarity"),
+        passage_count=result.get("passage_count"),
+    )
+    return result
 
 
 def _store_answer(
@@ -658,6 +728,285 @@ def _store_answer(
     _record_activity(question)
 
 
+def _external_cards(evidence: list[dict]) -> list[dict]:
+    """Build display-safe source cards for normalized external evidence."""
+    cards: list[dict] = []
+    for item in evidence:
+        cards.append(
+            source_record(
+                {**item, "text": str(item.get("text") or item.get("excerpt") or "")},
+                uploaded=False,
+            )
+        )
+    return cards
+
+
+def _external_provider_labels(evidence: list[dict]) -> list[str]:
+    try:
+        from research.providers.registry import PROVIDER_DISPLAY_NAMES
+    except Exception:
+        PROVIDER_DISPLAY_NAMES = {}  # type: ignore[assignment]
+    labels: list[str] = []
+    for item in evidence:
+        names = item.get("providers") or (
+            [item.get("provider")] if item.get("provider") else []
+        )
+        for name in names:
+            key = str(name or "").strip()
+            if not key:
+                continue
+            label = PROVIDER_DISPLAY_NAMES.get(
+                key.lower(), PROVIDER_DISPLAY_NAMES.get(key, key)
+            )
+            if label not in labels:
+                labels.append(label)
+    return labels
+
+
+def _retrieve_external_phase(
+    conversation: dict,
+    question: str,
+    request_id: str,
+    provider_labels: list[str],
+) -> None:
+    """Phase 1 of Yes: call external providers, persist and display records.
+
+    Records are stored as a conversation message with expanded source cards
+    and cached for synthesis. A rerun then renders those records before phase 2
+    (LLM synthesis) is attempted.
+    """
+    trace_event(
+        "external_phase_started",
+        request_id=request_id,
+        configured_providers=list(provider_labels)[:10],
+    )
+    thinking = st.empty()
+    _set_thinking(thinking, "Searching external scholarly sources…")
+    trace_event(
+        "external_providers_invoked",
+        request_id=request_id,
+        providers=list(provider_labels)[:10],
+        question_length=len(question),
+    )
+    try:
+        from app.services import scholarly_search
+
+        result = scholarly_search.search_external_sources(question)
+    except Exception as exc:
+        trace_event(
+            "external_providers_failed",
+            request_id=request_id,
+            error_type=type(exc).__name__,
+        )
+        result = {
+            "enabled": True,
+            "sources": [],
+            "errors": [str(exc)],
+            "providers": list(provider_labels),
+        }
+    if not isinstance(result, dict):
+        result = {
+            "enabled": True,
+            "sources": [],
+            "errors": ["External search returned an unexpected result."],
+            "providers": list(provider_labels),
+        }
+
+    sources = [item for item in (result.get("sources") or []) if isinstance(item, dict)]
+    errors = [
+        str(item)
+        for item in (result.get("errors") or [])
+        if str(item or "").strip()
+    ]
+    from agent.nodes import external_source_to_evidence
+
+    evidence = [external_source_to_evidence(item) for item in sources]
+    providers = _external_provider_labels(evidence) or [
+        str(item) for item in (result.get("providers") or provider_labels)
+    ]
+    trace_event(
+        "external_provider_search_completed",
+        request_id=request_id,
+        source_count=len(evidence),
+        error_count=len(errors),
+        providers=providers[:10],
+        cached=bool(result.get("cached")),
+    )
+
+    if evidence:
+        provider_text = ", ".join(providers) or "the configured external providers"
+        noun = "record" if len(evidence) == 1 else "records"
+        content = (
+            f"Retrieved {len(evidence)} external scholarly {noun} from {provider_text}. "
+            "These external metadata/abstract records are displayed before answer "
+            "synthesis; they are not part of the local corpus."
+        )
+        if errors:
+            content += (
+                f" Some providers reported issues: {'; '.join(errors[:3])}"
+            )
+        message = append_message(
+            st.session_state,
+            conversation["id"],
+            "assistant",
+            content,
+            sources=_external_cards(evidence),
+            language=detect_language(question),
+        )
+        message["external_records"] = True
+        message["sources_expanded"] = True
+        message["request_id"] = request_id
+        message["provider_count"] = len(providers)
+        message["providers"] = providers[:10]
+        _cache_external_results(conversation, request_id, question, evidence)
+        conversation["pending_external_synthesis"] = {
+            "question": question,
+            "request_id": request_id,
+            "providers": providers,
+        }
+        _store_conversation(conversation)
+        trace_event(
+            "external_results_persisted",
+            request_id=request_id,
+            record_count=len(evidence),
+            providers=providers[:10],
+            source_titles=[str(item.get("title") or "")[:120] for item in evidence[:3]],
+        )
+    else:
+        detail = (
+            f" Provider issues: {'; '.join(errors[:3])}" if errors else ""
+        )
+        content = (
+            "No external scholarly records were returned for this question, so "
+            f"answer synthesis was not started.{detail}"
+        )
+        message = append_message(
+            st.session_state,
+            conversation["id"],
+            "assistant",
+            content,
+            error=False,
+        )
+        message["external_records"] = True
+        message["external_search_empty"] = True
+        message["request_id"] = request_id
+        _store_conversation(conversation)
+        trace_event(
+            "external_results_persisted",
+            request_id=request_id,
+            record_count=0,
+            providers=providers[:10],
+            error_count=len(errors),
+        )
+    thinking.empty()
+    st.rerun()
+
+
+def _synthesize_with_cached_external(
+    conversation: dict,
+    question: str,
+    request_id: str,
+) -> None:
+    """Phase 2 of Yes/retry: synthesize using cached external evidence only."""
+    cache = conversation.get("external_results_cache") or {}
+    entry = cache.get(request_id)
+    if not entry or str(entry.get("question") or "").strip() != str(question).strip():
+        trace_event(
+            "synthesis_cached_evidence_missing",
+            request_id=request_id,
+        )
+        append_message(
+            st.session_state,
+            conversation["id"],
+            "assistant",
+            "I couldn't complete that research request: the retrieved external "
+            "records were no longer available in this session.",
+            error=True,
+        )
+        _store_conversation(conversation)
+        st.rerun()
+        return
+    external_evidence = list(entry.get("sources") or [])
+    providers = _external_provider_labels(external_evidence)
+    history = [
+        message
+        for message in (conversation.get("messages") or [])
+        if not message.get("info_notice")
+        and not message.get("synthesis_failed")
+        and not message.get("external_records")
+    ]
+    trace_event(
+        "generation_requested",
+        request_id=request_id,
+        phase="external_synthesis",
+        external_evidence_count=len(external_evidence),
+        provider_search_repeated=False,
+    )
+    thinking = st.empty()
+    try:
+        answer, sources, _external_sources, error = _stream_library_answer(
+            question,
+            history,
+            thinking,
+            use_external_search=False,
+            request_id=request_id,
+            conversation=conversation,
+            external_evidence=external_evidence,
+        )
+        if error:
+            trace_event(
+                "synthesis_failed",
+                request_id=request_id,
+                phase="external_synthesis",
+                error=error,
+            )
+            _store_external_failure(
+                conversation,
+                question,
+                request_id,
+                external_evidence,
+                error,
+            )
+            thinking.empty()
+            _store_conversation(conversation)
+            st.rerun()
+            return
+        _store_answer(conversation, question, answer, sources)
+        processed = set(conversation.get("processed_request_ids") or [])
+        processed.add(request_id)
+        conversation["processed_request_ids"] = sorted(processed)
+        conversation["external_last_used"] = {
+            "question": question,
+            "providers": providers,
+        }
+        _store_conversation(conversation)
+        trace_event(
+            "answer_persisted",
+            request_id=request_id,
+            phase="external_synthesis",
+            answer_chars=len(answer),
+            source_count=len(sources),
+        )
+    except Exception as exc:
+        trace_event(
+            "synthesis_failed",
+            request_id=request_id,
+            phase="external_synthesis",
+            error_type=type(exc).__name__,
+        )
+        append_message(
+            st.session_state,
+            conversation["id"],
+            "assistant",
+            f"I couldn't complete that research request: {exc}",
+            error=True,
+        )
+        _store_conversation(conversation)
+    finally:
+        thinking.empty()
+    st.rerun()
+
+
 def _process_library_question(
     conversation: dict,
     question: str,
@@ -670,7 +1019,9 @@ def _process_library_question(
     history = [
         message
         for message in (conversation.get("messages") or [])
-        if not message.get("info_notice") and not message.get("synthesis_failed")
+        if not message.get("info_notice")
+        and not message.get("synthesis_failed")
+        and not message.get("external_records")
     ]
     if append_user:
         append_message(
@@ -691,6 +1042,37 @@ def _process_library_question(
         and external_decision.get("insufficient_local")
     )
 
+    # Yes decision: phase 1 fetches external records, persists and displays
+    # them, then reruns for phase 2 synthesis. Never repeat provider calls if
+    # phase 1 already completed for this request.
+    if granted and external_decision is not None:
+        pending_synthesis = conversation.get("pending_external_synthesis") or {}
+        if (
+            str(pending_synthesis.get("request_id") or "") == request_id
+            and str(pending_synthesis.get("question") or "").strip()
+            == str(question).strip()
+        ):
+            return
+        cache_entry = (conversation.get("external_results_cache") or {}).get(request_id)
+        if cache_entry and str(cache_entry.get("question") or "").strip() == str(question).strip():
+            conversation["pending_external_synthesis"] = {
+                "question": question,
+                "request_id": request_id,
+                "providers": _external_provider_labels(
+                    list(cache_entry.get("sources") or [])
+                ),
+            }
+            _store_conversation(conversation)
+            st.rerun()
+            return
+        _retrieve_external_phase(
+            conversation,
+            question,
+            request_id,
+            list(provider_labels),
+        )
+        return
+
     # Local-first: probe the library only when no decision exists for this
     # request. If a consent offer is already pending for this exact question,
     # do not re-append the insufficient-evidence notice or re-probe, which
@@ -708,24 +1090,33 @@ def _process_library_question(
             if pending_question and pending_question != current_question:
                 conversation.pop("pending_external_offer", None)
                 _store_conversation(conversation)
-            probe = _probe_local_evidence(question)
+            probe = _probe_local_evidence(question, request_id=request_id)
             if not probe.get("sufficient", True):
-                message = str(probe.get("message") or insufficient_local_message())
-                append_message(
+                message_text = str(probe.get("message") or insufficient_local_message())
+                notice = append_message(
                     st.session_state,
                     conversation["id"],
                     "assistant",
-                    message,
+                    message_text,
                     info_notice=True,
                     title="Insufficient local evidence",
                 )
+                notice["request_id"] = request_id
+                notice["notice_kind"] = "insufficient_local"
                 conversation["pending_external_offer"] = {
                     "question": question,
                     "request_id": request_id,
-                    "message": message,
+                    "message": message_text,
                     "insufficient_local": True,
                 }
                 _store_conversation(conversation)
+                trace_event(
+                    "insufficient_message_persisted",
+                    request_id=request_id,
+                    reason=str(probe.get("reason") or ""),
+                    top_similarity=probe.get("top_similarity"),
+                    message_chars=len(message_text),
+                )
                 st.rerun()
 
     # While a consent offer for this question awaits the user's Yes/No
@@ -751,29 +1142,24 @@ def _process_library_question(
 
     thinking = st.empty()
     try:
+        trace_event(
+            "generation_requested",
+            request_id=request_id,
+            phase="local_only",
+            external_evidence_count=0,
+            provider_search_repeated=False,
+        )
         answer, sources, external_sources, error = _stream_library_answer(
             question,
             history,
             thinking,
-            use_external_search=granted,
+            use_external_search=False,
             request_id=request_id,
             conversation=conversation,
+            external_evidence=None,
         )
         if error:
-            # Generation/workflow failed. If external records were retrieved,
-            # keep them visible and offer a retry that does not re-search.
-            if external_sources:
-                _store_external_failure(
-                    conversation,
-                    question,
-                    request_id,
-                    external_sources,
-                    error,
-                )
-                thinking.empty()
-                _store_conversation(conversation)
-                st.rerun()
-                return
+            # Local-only generation failed.
             thinking.empty()
             append_message(
                 st.session_state,
@@ -790,12 +1176,15 @@ def _process_library_question(
         processed = set(conversation.get("processed_request_ids") or [])
         processed.add(request_id)
         conversation["processed_request_ids"] = sorted(processed)
-        if granted:
-            conversation["external_last_used"] = {
-                "question": question,
-                "providers": provider_labels,
-            }
         _store_conversation(conversation)
+        trace_event(
+            "answer_persisted",
+            request_id=request_id,
+            phase="local_only",
+            answer_chars=len(answer),
+            source_count=len(sources),
+            limited=bool(limitation),
+        )
     except Exception as exc:
         thinking.empty()
         append_message(
@@ -814,8 +1203,8 @@ def _process_library_question(
 def _cache_external_results(
     conversation: dict, request_id: str, question: str, external_sources: list[dict]
 ) -> None:
-    """Persist retrieved external records keyed by request so a synthesis retry
-    can reuse them without repeating provider calls."""
+    """Persist retrieved external records keyed by request so synthesis (and a
+    retry) can reuse them without repeating provider calls."""
     cache = conversation.setdefault("external_results_cache", {})
     cache[request_id] = {
         "question": question,
@@ -838,23 +1227,21 @@ def _store_external_failure(
     external_sources: list[dict],
     error_message: str,
 ) -> None:
-    """Record retrieved external results alongside a synthesis failure.
+    """Record a synthesis failure while preserving the retrieved external records.
 
-    The results stay visible in the conversation with provider attribution, and
-    the failure is communicated clearly. A retry can re-run synthesis without
-    re-searching the providers.
+    The records already rendered before synthesis remain in the conversation
+    (expanded source cards) and stay cached for retry without provider searches.
     """
-    sources = [
-        source_record(
-            {**item, "text": item.get("text") or item.get("excerpt", "")},
-            uploaded=False,
-        )
-        for item in external_sources
-    ]
+    has_records_message = any(
+        message.get("external_records")
+        and message.get("request_id") == request_id
+        for message in (conversation.get("messages") or [])
+    )
+    sources = [] if has_records_message else _external_cards(list(external_sources))
     detail = (
         "I retrieved external scholarly records, but answer synthesis did not "
-        "complete successfully. Your retrieved results remain below; retry "
-        "synthesis to generate an answer without repeating the provider searches."
+        "complete successfully. Your retrieved results remain available above; "
+        "retry synthesis to generate an answer without repeating the provider searches."
     )
     message = append_message(
         st.session_state,
@@ -871,16 +1258,32 @@ def _store_external_failure(
 
 def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool:
     """Re-run answer synthesis using cached external results (no provider re-search)."""
+    trace_event(
+        "retry_synthesis_requested",
+        request_id=request_id,
+        question_length=len(question),
+    )
     cache = conversation.get("external_results_cache", {})
     entry = cache.get(request_id)
     if not entry or str(entry.get("question") or "").strip() != str(question).strip():
+        trace_event("retry_synthesis_unavailable", request_id=request_id)
         return False
     external_evidence = list(entry.get("sources") or [])
+    providers = _external_provider_labels(external_evidence)
     history = [
         message
         for message in (conversation.get("messages") or [])
-        if not message.get("info_notice") and not message.get("synthesis_failed")
+        if not message.get("info_notice")
+        and not message.get("synthesis_failed")
+        and not message.get("external_records")
     ]
+    trace_event(
+        "generation_requested",
+        request_id=request_id,
+        phase="retry_synthesis",
+        external_evidence_count=len(external_evidence),
+        provider_search_repeated=False,
+    )
     thinking = st.empty()
     try:
         answer, sources, _external_sources, error = _stream_library_answer(
@@ -893,6 +1296,12 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
             external_evidence=external_evidence,
         )
         if error:
+            trace_event(
+                "synthesis_failed",
+                request_id=request_id,
+                phase="retry_synthesis",
+                error=error,
+            )
             thinking.empty()
             append_message(
                 st.session_state,
@@ -906,12 +1315,34 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
             st.rerun()
             return True
         _store_answer(conversation, question, answer, sources)
-        thinking.empty()
+        for message in conversation.get("messages") or []:
+            if message.get("synthesis_failed") and message.get("request_id") == request_id:
+                message["retry_resolved"] = True
+        processed = set(conversation.get("processed_request_ids") or [])
+        processed.add(request_id)
+        conversation["processed_request_ids"] = sorted(processed)
+        conversation["external_last_used"] = {
+            "question": question,
+            "providers": providers,
+        }
         _store_conversation(conversation)
+        trace_event(
+            "answer_persisted",
+            request_id=request_id,
+            phase="retry_synthesis",
+            answer_chars=len(answer),
+            source_count=len(sources),
+        )
         thinking.empty()
         st.rerun()
         return True
     except Exception as exc:
+        trace_event(
+            "synthesis_failed",
+            request_id=request_id,
+            phase="retry_synthesis",
+            error_type=type(exc).__name__,
+        )
         thinking.empty()
         append_message(
             st.session_state,
@@ -928,6 +1359,8 @@ def _retry_synthesis(conversation: dict, question: str, request_id: str) -> bool
 
 def _render_retry_synthesis_button(conversation: dict, message: dict) -> None:
     """Render a retry-synthesis action for a failed-synthesis assistant turn."""
+    if message.get("retry_resolved"):
+        return
     request_id = message.get("request_id")
     if not request_id:
         return
@@ -1008,6 +1441,7 @@ def _migrate_legacy_ra_state(conversation: dict) -> None:
 
 def render_research_assistant() -> None:
     """Render the single conversational experience shared by every research task."""
+    _trace_once("page_rendered", "page_rendered", process_id=os.getpid())
     try:
         api_ok = is_api_configured()
     except Exception:
@@ -1041,7 +1475,36 @@ def render_research_assistant() -> None:
     if messages:
         for index, message in enumerate(messages):
             _render_message(message, index)
-            if message.get("synthesis_failed") and message.get("request_id"):
+            message_request_id = message.get("request_id")
+            if (
+                message.get("notice_kind") == "insufficient_local"
+                and message_request_id
+            ):
+                _trace_once(
+                    f"insufficient_message_displayed:{conversation['id']}",
+                    "insufficient_message_displayed",
+                    str(message_request_id),
+                    message_chars=len(str(message.get("content") or "")),
+                )
+            if message.get("external_records") and message_request_id:
+                if message.get("external_search_empty"):
+                    _trace_once(
+                        f"external_empty_displayed:{conversation['id']}",
+                        "external_results_rendered",
+                        str(message_request_id),
+                        record_count=0,
+                        providers=list(message.get("providers") or []),
+                    )
+                else:
+                    _trace_once(
+                        f"external_results_rendered:{conversation['id']}",
+                        "external_results_rendered",
+                        str(message_request_id),
+                        record_count=len(message.get("sources") or []),
+                        providers=list(message.get("providers") or []),
+                        expanded=bool(message.get("sources_expanded")),
+                    )
+            if message.get("synthesis_failed") and message_request_id:
                 _render_retry_synthesis_button(conversation, message)
     else:
         st.markdown(
@@ -1108,6 +1571,13 @@ def render_research_assistant() -> None:
             if document is None:
                 _clear_stale_offer(conversation, submitted_text)
                 _store_conversation(conversation)
+                trace_event(
+                    "question_submitted",
+                    request_id=_request_id(submitted_text),
+                    conversation_id=conversation["id"],
+                    question_length=len(submitted_text),
+                    document_attached=False,
+                )
                 _process_library_question(conversation, submitted_text)
             else:
                 _store_conversation(conversation)
@@ -1145,6 +1615,23 @@ def render_research_assistant() -> None:
                 append_user=False,
                 external_decision=decision,
             )
+
+    # Phase 2 of a Yes decision: records have already been rendered above from
+    # the persisted records message; synthesize with cached evidence only.
+    pending_synthesis = conversation.get("pending_external_synthesis")
+    if pending_synthesis and document is None and api_ok:
+        conversation.pop("pending_external_synthesis", None)
+        _store_conversation(conversation)
+        synthesis_question = str(pending_synthesis.get("question") or "").strip()
+        synthesis_request_id = str(pending_synthesis.get("request_id") or "")
+        if synthesis_question and synthesis_request_id:
+            _synthesize_with_cached_external(
+                conversation,
+                synthesis_question,
+                synthesis_request_id,
+            )
+
+    st.caption(f"Research Assistant build {BUILD_MARKER}")
 
 
 if __name__ == "__main__":

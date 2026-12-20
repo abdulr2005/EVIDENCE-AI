@@ -96,6 +96,7 @@ def run_research_query_stream(
     use_external_search: bool = False,
     structured_output: Optional[bool] = None,
     external_evidence: Optional[list[dict]] = None,
+    request_id: Optional[str] = None,
 ):
     """Stream a research query through the LangGraph workflow.
 
@@ -128,6 +129,8 @@ def run_research_query_stream(
         initial_state["structured_output"] = True
     if external_evidence:
         initial_state["external_evidence"] = external_evidence
+    if request_id:
+        initial_state["request_id"] = request_id
 
     def _events():
         accumulated: dict = {}

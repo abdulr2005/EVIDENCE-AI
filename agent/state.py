@@ -45,6 +45,7 @@ class AgentState(TypedDict, total=False):
     analysis_type: str
     conversation_history: list[dict]
     stream_generation: bool
+    request_id: str
 
     search_queries: list[str]
     query_plan: dict

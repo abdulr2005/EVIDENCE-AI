@@ -5,6 +5,16 @@ from agent.state import AgentState
 from retrieval.retriever import search_chunks
 
 
+def trace_event(event: str, **fields):
+    """Lazy wrapper to avoid importing ``app.services`` during agent startup."""
+    try:
+        from app.services.research_trace import trace_event as _trace
+
+        return _trace(event, **fields)
+    except Exception:
+        return None
+
+
 def _stream_writer():
     try:
         from langgraph.config import get_stream_writer
@@ -139,7 +149,7 @@ def plan_node(state: AgentState, *, plan_fn) -> dict:
     return {"query_plan": plan_dict, "search_queries": queries}
 
 
-def _external_source_to_evidence(source: dict) -> dict:
+def external_source_to_evidence(source: dict) -> dict:
     year = source.get("publication_year") or source.get("year")
     text = source.get("excerpt") or source.get("text") or source.get("abstract") or ""
     provider = source.get("provider") or "external"
@@ -179,6 +189,10 @@ def _external_source_to_evidence(source: dict) -> dict:
     }
 
 
+# Backwards-compatible private alias for existing callers/tests.
+_external_source_to_evidence = external_source_to_evidence
+
+
 def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
     """Run optional external scholarly search with safe fallback on errors."""
     empty = {
@@ -186,6 +200,7 @@ def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
         "external_sources": [],
         "external_errors": [],
     }
+    request_id = state.get("request_id")
     question = state.get("research_question") or state.get("claim")
     if not question:
         empty["external_errors"] = ["Research question is missing."]
@@ -200,6 +215,11 @@ def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
             "message": "Searching external scholarly metadata providers...",
         }
     )
+    trace_event(
+        "external_providers_invoked",
+        request_id=request_id,
+        question_length=len(str(question)),
+    )
     try:
         plan = state.get("query_plan") or None
         try:
@@ -207,6 +227,11 @@ def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
         except TypeError:
             result = search_fn(question)
     except Exception as exc:
+        trace_event(
+            "external_providers_failed",
+            request_id=request_id,
+            error_type=type(exc).__name__,
+        )
         _emit_stream_event(
             {
                 "type": "status",
@@ -238,7 +263,14 @@ def external_retrieve_node(state: AgentState, *, search_fn) -> dict:
         for item in (result.get("errors") or [])
         if str(item or "").strip()
     ]
-    evidence = [_external_source_to_evidence(item) for item in sources]
+    evidence = [external_source_to_evidence(item) for item in sources]
+    trace_event(
+        "external_providers_completed",
+        request_id=request_id,
+        source_count=len(evidence),
+        error_count=len(errors),
+        providers=list(result.get("providers") or [])[:10],
+    )
     if errors:
         _emit_stream_event(
             {
@@ -742,13 +774,26 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
     from app.services.generation_errors import (
         complete_with_bounded_retries,
         format_generation_error,
+        reasoning_control_body,
         stream_text_with_bounded_retries,
     )
 
+    request_id = state.get("request_id")
+    reasoning_body = reasoning_control_body()
     max_tokens = _generation_max_tokens()
     temperature = _generation_temperature()
     timeout = _generation_timeout()
     deadline = time.monotonic() + _request_timeout()
+    trace_event(
+        "generation_invoked",
+        request_id=request_id,
+        model=model,
+        stream=bool(state.get("stream_generation")),
+        max_tokens=max_tokens,
+        local_evidence_count=len(evidence_items),
+        external_evidence_count=len(external_items),
+        reasoning_disabled="reasoning" in reasoning_body,
+    )
     report = ""
     if state.get("stream_generation"):
         writer = _stream_writer()
@@ -775,6 +820,7 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                     max_tokens=max_tokens,
                     stream=True,
                     timeout=timeout,
+                    extra_body=reasoning_body,
                 ),
                 _delta_text,
                 on_retry=_on_retry,
@@ -790,6 +836,12 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             message = "The answer generation took too long and was stopped. Please retry with a shorter question or switch OPENROUTER_MODEL to the free router."
             _emit_stream_event(
                 {"type": "error", "stage": "generate", "message": message}
+            )
+            trace_event(
+                "generation_failed",
+                request_id=request_id,
+                reason="timeout",
+                partial_chars=len(partial),
             )
             return {
                 "final_report": (partial + "\n\n_(Generation was interrupted: timeout)_").strip()
@@ -809,6 +861,13 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                         "level": "warning",
                     }
                 )
+                trace_event(
+                    "generation_failed",
+                    request_id=request_id,
+                    reason="exception_with_partial",
+                    error_type=type(exc).__name__,
+                    partial_chars=len(partial),
+                )
                 return {
                     "final_report": partial
                     + f"\n\n_(Generation was interrupted: {message})_",
@@ -816,6 +875,12 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                 }
             _emit_stream_event(
                 {"type": "error", "stage": "generate", "message": message}
+            )
+            trace_event(
+                "generation_failed",
+                request_id=request_id,
+                reason="exception",
+                error_type=type(exc).__name__,
             )
             return {"final_report": message, "sources": []}
     else:
@@ -827,6 +892,7 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     timeout=timeout,
+                    extra_body=reasoning_body,
                 ),
                 retry_on_empty=True,
                 is_empty=_completion_is_empty,
@@ -839,11 +905,22 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             _emit_stream_event(
                 {"type": "error", "stage": "generate", "message": message}
             )
+            trace_event(
+                "generation_failed",
+                request_id=request_id,
+                reason="timeout",
+            )
             return {"final_report": message, "sources": []}
         except Exception as exc:
             message = format_generation_error(exc, model=model)
             _emit_stream_event(
                 {"type": "error", "stage": "generate", "message": message}
+            )
+            trace_event(
+                "generation_failed",
+                request_id=request_id,
+                reason="exception",
+                error_type=type(exc).__name__,
             )
             return {"final_report": message, "sources": []}
 
@@ -856,6 +933,11 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
         _emit_stream_event(
             {"type": "error", "stage": "generate", "message": message}
         )
+        trace_event(
+            "generation_failed",
+            request_id=request_id,
+            reason="empty_answer",
+        )
         return {"final_report": message, "sources": []}
 
     if state.get("intent") == "claim_verification" and not state.get("classified_evidence"):
@@ -864,6 +946,12 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             "source-based summary and not a claim-verification result.\n\n" + report
         )
 
+    trace_event(
+        "generation_succeeded",
+        request_id=request_id,
+        report_chars=len(report.strip()),
+        source_count=len(source_records),
+    )
     return {
         "final_report": report.strip(),
         "sources": source_records,

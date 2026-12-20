@@ -260,6 +260,32 @@ def test_generate_node_stream_retries_before_first_token(monkeypatch):
     assert len(llm.calls) == 2
 
 
+def test_generate_node_disables_hidden_reasoning_without_raising_token_budget(monkeypatch):
+    monkeypatch.setenv("GENERATION_DISABLE_REASONING", "true")
+    monkeypatch.setenv("GENERATION_MAX_TOKENS", "1500")
+
+    llm = FakeLLM()
+    nodes.generate_node(_generate_state(), llm_client=llm, model="openrouter/free")
+    kwargs = llm.calls[0]
+    assert kwargs["extra_body"] == {"reasoning": {"enabled": False}}
+    assert kwargs["max_tokens"] == 1500
+    assert kwargs["model"] == "openrouter/free"
+
+    stream_llm = FakeLLM()
+    nodes.generate_node(
+        _generate_state(stream_generation=True),
+        llm_client=stream_llm,
+        model="openrouter/free",
+    )
+    assert stream_llm.calls[0]["extra_body"] == {"reasoning": {"enabled": False}}
+    assert stream_llm.calls[0]["max_tokens"] == 1500
+
+
+def test_reasoning_control_body_can_be_opted_out(monkeypatch):
+    monkeypatch.setenv("GENERATION_DISABLE_REASONING", "false")
+    assert ge.reasoning_control_body() == {}
+
+
 def test_structured_output_instruction_is_prompt_based_only(monkeypatch):
     llm = FakeLLM()
     nodes.generate_node(

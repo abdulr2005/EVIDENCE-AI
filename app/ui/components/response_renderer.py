@@ -324,12 +324,18 @@ def sources_to_html(sources: Iterable[Any]) -> str:
     return f'<div class="source-card-list">{cards}</div>'
 
 
-def render_sources_panel(sources: Iterable[Any], turn_index: int = 0) -> None:
-    """Render the collapsible source cards for an assistant turn."""
+def render_sources_panel(
+    sources: Iterable[Any], turn_index: int = 0, *, expanded: bool = False
+) -> None:
+    """Render the collapsible source cards for an assistant turn.
+
+    External records fetched before synthesis pass ``expanded=True`` so the
+    retrieved records are visibly displayed before any model call begins.
+    """
     source_list = list(sources or [])
     if not source_list:
         return
-    with st.expander(f"Sources ({len(source_list)})", expanded=False):
+    with st.expander(f"Sources ({len(source_list)})", expanded=expanded):
         st.markdown(sources_to_html(source_list), unsafe_allow_html=True)
 
 
@@ -388,7 +394,11 @@ def render_assistant_message(message: dict, turn_index: int = 0) -> None:
             blocks_to_html(response, raw_content=content, language=language),
             unsafe_allow_html=True,
         )
-    render_sources_panel(response.sources or message.get("sources") or [], turn_index)
+    render_sources_panel(
+        response.sources or message.get("sources") or [],
+        turn_index,
+        expanded=bool(message.get("sources_expanded")),
+    )
 
 
 __all__ = [

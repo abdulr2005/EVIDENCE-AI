@@ -378,11 +378,13 @@ def generate_answer(
     from app.services.generation_errors import (
         complete_with_bounded_retries,
         format_generation_error,
+        reasoning_control_body,
     )
 
     params = _generation_params()
     timeout = _generation_timeout()
     deadline = time.monotonic() + _request_timeout()
+    reasoning_body = reasoning_control_body()
     try:
         response = complete_with_bounded_retries(
             lambda: client.chat.completions.create(
@@ -390,6 +392,7 @@ def generate_answer(
                 messages=messages,
                 stream=False,
                 timeout=timeout,
+                extra_body=reasoning_body,
                 **params,
             ),
             retry_on_empty=True,
@@ -450,12 +453,14 @@ def generate_answer_stream(
     client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
     from app.services.generation_errors import (
         format_generation_error,
+        reasoning_control_body,
         stream_text_with_bounded_retries,
     )
 
     params = _generation_params()
     timeout = _generation_timeout()
     deadline = time.monotonic() + _request_timeout()
+    reasoning_body = reasoning_control_body()
     yielded = False
     try:
         for text in stream_text_with_bounded_retries(
@@ -464,6 +469,7 @@ def generate_answer_stream(
                 messages=messages,
                 stream=True,
                 timeout=timeout,
+                extra_body=reasoning_body,
                 **params,
             ),
             _chunk_delta_text,

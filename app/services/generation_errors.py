@@ -9,6 +9,7 @@ token found in an error body is scrubbed before a message is produced.
 from __future__ import annotations
 
 import json
+import os
 import re
 import time
 from typing import Any, Callable, Optional
@@ -25,6 +26,22 @@ _WHITESPACE_RE = re.compile(r"\s+")
 def redact_secrets(text: Any) -> str:
     """Return text with anything resembling an API key replaced."""
     return _SECRET_RE.sub("sk-***REDACTED***", str(text or ""))
+
+
+def reasoning_control_body() -> dict[str, Any]:
+    """Return OpenRouter request options that keep visible answer tokens flowing.
+
+    The free router can select reasoning-only models that consume the bounded
+    completion budget on hidden reasoning and return empty ``content``. Asking
+    OpenRouter to disable hidden reasoning keeps the generated answer visible
+    within the existing ``GENERATION_MAX_TOKENS`` budget without changing the
+    model or raising the token limit. Set ``GENERATION_DISABLE_REASONING=false``
+    to opt out.
+    """
+    raw = str(os.getenv("GENERATION_DISABLE_REASONING", "true")).strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return {}
+    return {"reasoning": {"enabled": False}}
 
 
 def _clip(text: Any, limit: int = 240) -> str:
@@ -372,6 +389,7 @@ __all__ = [
     "format_generation_error",
     "is_retryable_generation_error",
     "redact_secrets",
+    "reasoning_control_body",
     "retry_delay_seconds",
     "stream_text_with_bounded_retries",
 ]
