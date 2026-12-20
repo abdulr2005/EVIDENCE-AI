@@ -557,10 +557,28 @@ def _build_result(
         if str(page.get("text") or "").strip()
     )
     if not full_text.strip():
-        raise ValueError(
-            "No readable text found. "
-            "This PDF may contain scanned images."
-        )
+        message = "No readable text found. This PDF may contain scanned images."
+        ocr_enabled = bool(options.get("ocr_enabled", True))
+        if not ocr_enabled:
+            message += " OCR is disabled (PDF_OCR_ENABLED=false)."
+        elif not ocr_available:
+            message += (
+                " OCR was requested but no usable OCR backend is available: "
+                "install Tesseract and pytesseract, or set TESSERACT_CMD to the "
+                "Tesseract executable."
+            )
+        else:
+            message += (
+                " OCR was available but produced no usable text on the affected pages."
+            )
+        ocr_warnings = [
+            str(warning)
+            for warning in warnings
+            if "ocr" in str(warning).lower() or "tesseract" in str(warning).lower()
+        ]
+        if ocr_warnings:
+            message += " " + " ".join(ocr_warnings[:2])
+        raise ValueError(message)
     return {
         "file_name": pdf_path.name,
         "page_count": page_count,

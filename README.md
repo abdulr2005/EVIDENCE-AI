@@ -192,6 +192,33 @@ python -m pip install -r requirements.txt
 
 Install platform-compatible PyTorch and Transformers packages if not already available (`ml/deberta_verifier.py` uses PyTorch/Transformers; `ingestion/chunker.py` uses Transformers). Optional OCR additionally needs the Tesseract executable and Python package support for it; optional Docling is only used when explicitly enabled.
 
+### Optional OCR setup (Windows)
+
+Verified working setup for scanned-PDF OCR (English and Arabic):
+
+```powershell
+# 1) Install the Tesseract engine (UB Mannheim build) and the Python binding
+winget install --id UB-Mannheim.TesseractOCR -e
+.\.venv\Scripts\python.exe -m pip install pytesseract
+
+# 2) Point the app at the executable when it is not on PATH
+#    (add to .env): TESSERACT_CMD=C:\Program Files\Tesseract-OCR\tesseract.exe
+
+# 3) For Arabic (or other) languages, place traineddata in a user-writable
+#    tessdata directory and set TESSDATA_PREFIX to that directory (Tesseract 5):
+$tessdata = "$env:LOCALAPPDATA\tesseract-tessdata"
+New-Item -ItemType Directory -Force -Path $tessdata
+Copy-Item "C:\Program Files\Tesseract-OCR\tessdata\eng.traineddata" $tessdata
+Invoke-WebRequest "https://github.com/tesseract-ocr/tessdata_fast/raw/main/ara.traineddata" -OutFile "$tessdata\ara.traineddata"
+#    (add to .env): TESSDATA_PREFIX=%LOCALAPPDATA%\tesseract-tessdata
+```
+
+Without Tesseract the app still starts; scanned pages report an explanatory
+"no readable text / OCR unavailable" message instead of failing. Optional
+Docling (`pip install docling`, `PDF_DOCLING_ENABLED=true`) adds layout-aware
+parsing but downloads layout models on first use and is noticeably slower than
+the PyMuPDF default; keep it disabled unless layout quality is required.
+
 Create a private local configuration file from the template, then edit it in a text editor:
 
 ```powershell

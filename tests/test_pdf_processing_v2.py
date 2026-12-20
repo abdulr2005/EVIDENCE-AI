@@ -213,6 +213,32 @@ def test_ocr_disabled_flag_skips_backend_and_error_behavior_is_preserved(tmp_pat
         extract_pdf(only_scan, options={"ocr_enabled": False})
 
 
+def test_no_text_error_explains_ocr_state(tmp_path):
+    only_scan = tmp_path / "scan_only.pdf"
+    with pymupdf.open() as pdf:
+        _new_scan_page(pdf)
+        pdf.save(only_scan)
+
+    with pytest.raises(ValueError, match="OCR is disabled"):
+        extract_pdf(only_scan, options={"ocr_enabled": False})
+
+    def unavailable_ocr(*_args, **_kwargs):
+        return {
+            "available": False,
+            "text": "",
+            "engine": "tesseract",
+            "error": "Tesseract OCR is unavailable: executable not found.",
+        }
+
+    with pytest.raises(ValueError, match="no usable text") as excinfo:
+        extract_pdf(
+            only_scan,
+            ocr_engine=unavailable_ocr,
+            options={"ocr_enabled": True, "ocr_cache_enabled": False},
+        )
+    assert "Tesseract OCR is unavailable" in str(excinfo.value)
+
+
 def test_ocr_cache_prevents_repeat_calls_and_missing_backend_is_graceful(
     tmp_path, monkeypatch
 ):
