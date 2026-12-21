@@ -1,3 +1,4 @@
+import os
 from functools import lru_cache
 from pathlib import Path
 
@@ -12,27 +13,43 @@ from ml.calibration import get_active_calibration
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-MODEL_DIR = (
+DEFAULT_MODEL_DIR = (
     PROJECT_ROOT
     / "artifacts"
     / "models"
     / "scifact_deberta"
 )
+MODEL_DIR = DEFAULT_MODEL_DIR
 
 MAX_LENGTH = 256
 
 
+def resolve_model_dir() -> Path:
+    """Resolve the active verifier checkpoint, allowing safe env override.
+
+    Keeping ``DEBERTA_MODEL_DIR`` optional enables testing a versioned
+    candidate checkpoint and instant rollback to ``artifacts/models/scifact_deberta``
+    without overwriting production weights.
+    """
+    override = (os.getenv("DEBERTA_MODEL_DIR") or "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        return candidate if candidate.is_absolute() else PROJECT_ROOT / candidate
+    return MODEL_DIR
+
+
 @lru_cache(maxsize=1)
 def load_verifier():
+    model_dir = resolve_model_dir()
 
-    if not (MODEL_DIR / "config.json").exists():
+    if not (model_dir / "config.json").exists():
         raise FileNotFoundError(
-            f"Model configuration not found: {MODEL_DIR}"
+            f"Model configuration not found: {model_dir}"
         )
 
-    if not (MODEL_DIR / "model.safetensors").exists():
+    if not (model_dir / "model.safetensors").exists():
         raise FileNotFoundError(
-            f"Model weights not found: {MODEL_DIR}"
+            f"Model weights not found: {model_dir}"
         )
 
     device = torch.device(
@@ -40,12 +57,12 @@ def load_verifier():
     )
 
     tokenizer = AutoTokenizer.from_pretrained(
-        str(MODEL_DIR),
+        str(model_dir),
         local_files_only=True,
     )
 
     model = AutoModelForSequenceClassification.from_pretrained(
-        str(MODEL_DIR),
+        str(model_dir),
         local_files_only=True,
     )
 
@@ -83,11 +100,13 @@ def _validate_inputs(claim, evidences):
 def _run_model(claim, evidences):
     model, tokenizer, device, id2label = load_verifier()
     # The model was trained with evidence as premise and claim as hypothesis.
+    # Use truncation="only_first" so a long evidence passage never truncates
+    # negation, comparison, or qualifier terms in the claim hypothesis.
     inputs = tokenizer(
         [text.strip() for text in evidences],
         [claim.strip()] * len(evidences),
         return_tensors="pt",
-        truncation=True,
+        truncation="only_first",
         max_length=MAX_LENGTH,
         padding=True,
     )
