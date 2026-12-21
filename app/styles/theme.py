@@ -657,7 +657,11 @@ def _base_css() -> str:
     .stButton > button,
     [data-testid="stBaseButton-secondary"],
     [data-testid="stBaseButton-primary"],
-    [data-testid="stBaseButton-tertiary"] {
+    [data-testid="stBaseButton-tertiary"],
+    [data-testid="stBaseLinkButton-secondary"],
+    [data-testid="stBaseLinkButton-primary"],
+    [data-testid="stBaseLinkButton-tertiary"],
+    [data-testid="stLinkButton"] > a {
         border-radius: var(--radius-md) !important;
         font-family: var(--font-sans) !important;
         font-size: 0.9375rem !important;
@@ -666,39 +670,57 @@ def _base_css() -> str:
         height: auto !important;
         padding: 0.55rem 1rem !important;
         box-shadow: none !important;
+        text-decoration: none !important;
         transition: background-color 120ms ease, border-color 120ms ease;
     }
-    [data-testid="stBaseButton-primary"] {
+    [data-testid="stBaseButton-primary"],
+    [data-testid="stBaseLinkButton-primary"] {
         background-color: var(--action) !important;
         border: 1px solid var(--action) !important;
         color: var(--action-text) !important;
     }
-    [data-testid="stBaseButton-primary"]:hover {
+    [data-testid="stBaseButton-primary"]:hover,
+    [data-testid="stBaseLinkButton-primary"]:hover {
         background-color: var(--action-hover) !important;
         border-color: var(--action-hover) !important;
         color: var(--action-text) !important;
     }
     [data-testid="stBaseButton-primary"] p,
-    [data-testid="stBaseButton-primary"] span {
+    [data-testid="stBaseButton-primary"] span,
+    [data-testid="stBaseLinkButton-primary"] p,
+    [data-testid="stBaseLinkButton-primary"] span {
         color: var(--action-text) !important;
         font-size: inherit !important;
     }
     [data-testid="stBaseButton-secondary"],
-    [data-testid="stBaseButton-tertiary"] {
+    [data-testid="stBaseButton-tertiary"],
+    [data-testid="stBaseLinkButton-secondary"],
+    [data-testid="stBaseLinkButton-tertiary"],
+    [data-testid="stLinkButton"] > a {
         background-color: var(--surface-secondary) !important;
         border: 1px solid var(--border-strong) !important;
         color: var(--text-primary) !important;
     }
     [data-testid="stBaseButton-secondary"]:hover,
-    [data-testid="stBaseButton-tertiary"]:hover {
+    [data-testid="stBaseButton-tertiary"]:hover,
+    [data-testid="stBaseLinkButton-secondary"]:hover,
+    [data-testid="stBaseLinkButton-tertiary"]:hover,
+    [data-testid="stLinkButton"] > a:hover {
         background-color: var(--surface-hover) !important;
         border-color: var(--action-border) !important;
         color: var(--text-primary) !important;
+        text-decoration: none !important;
     }
     [data-testid="stBaseButton-secondary"] p,
     [data-testid="stBaseButton-tertiary"] p,
     [data-testid="stBaseButton-secondary"] span,
-    [data-testid="stBaseButton-tertiary"] span {
+    [data-testid="stBaseButton-tertiary"] span,
+    [data-testid="stBaseLinkButton-secondary"] p,
+    [data-testid="stBaseLinkButton-tertiary"] p,
+    [data-testid="stBaseLinkButton-secondary"] span,
+    [data-testid="stBaseLinkButton-tertiary"] span,
+    [data-testid="stLinkButton"] > a p,
+    [data-testid="stLinkButton"] > a span {
         color: var(--text-primary) !important;
         font-size: inherit !important;
     }
@@ -1028,8 +1050,66 @@ def _base_css() -> str:
     [data-testid="stAlert"]:has([data-testid="stAlertContentError"]) [data-testid="stIconMaterial"] {
         color: var(--danger) !important;
     }
-    [data-testid="stSpinner"] { color: var(--text-secondary) !important; }
-    [data-testid="stSpinner"] > div { border-top-color: var(--action) !important; }
+    [data-testid="stSpinner"] {
+        display: flex !important;
+        align-items: center !important;
+        color: var(--text-primary) !important;
+        padding: 0.5rem 0 !important;
+    }
+    [data-testid="stSpinner"] > div {
+        display: flex !important;
+        align-items: center !important;
+        gap: 0.65rem !important;
+        color: var(--text-primary) !important;
+    }
+    [data-testid="stSpinner"] [data-testid="stSpinnerIcon"] {
+        width: 22px !important;
+        height: 22px !important;
+        min-width: 22px !important;
+        min-height: 22px !important;
+        border: 3px solid color-mix(in srgb, var(--border-strong) 80%, transparent) !important;
+        border-top-color: var(--action) !important;
+        border-radius: 50% !important;
+        background: transparent !important;
+        animation: cv-spin 0.8s linear infinite !important;
+    }
+    .cv-loading-box {
+        display: inline-flex;
+        align-items: center;
+        gap: 0.75rem;
+        min-height: 2.85rem;
+        padding: 0.55rem 0.95rem;
+        margin: 0.25rem 0 0.1rem 0;
+        border: 1px solid var(--border-strong);
+        border-left: 3px solid var(--action);
+        border-radius: var(--radius-md);
+        background-color: var(--surface-secondary);
+        color: var(--text-primary);
+        font-size: 0.9375rem;
+        font-weight: 500;
+        line-height: 1.4;
+    }
+    .cv-loading-spinner {
+        width: 20px;
+        height: 20px;
+        min-width: 20px;
+        min-height: 20px;
+        border: 3px solid color-mix(in srgb, var(--border-strong) 85%, transparent);
+        border-top-color: var(--action);
+        border-radius: 50%;
+        animation: cv-spin 0.8s linear infinite;
+        flex-shrink: 0;
+    }
+    @keyframes cv-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+        .cv-loading-spinner,
+        [data-testid="stSpinner"] [data-testid="stSpinnerIcon"] {
+            animation-duration: 2.4s;
+        }
+    }
     [data-testid="stStatusWidget"] {
         background-color: var(--surface-secondary) !important;
         border: 1px solid var(--border) !important;

@@ -152,6 +152,22 @@ def _render_excluded_passages(excluded: list[dict]):
                 st.caption(item["relevance_reason"])
 
 
+def _render_loading_indicator(placeholder, message: str):
+    """Render a clearly visible, continuously rotating circular spinner."""
+    placeholder.markdown(
+        '<div class="cv-loading-box" role="status" aria-live="polite" aria-busy="true">'
+        '<span class="cv-loading-spinner" aria-hidden="true"></span>'
+        f'<span>{html.escape(message)}</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _start_claim_verification():
+    """Lock the submit button synchronously on click to prevent duplicate runs."""
+    st.session_state["claim_verification_in_flight"] = True
+
+
 def render_claim_verification():
     """Render retrieval, relevance gating, local model inference, and evidence groups."""
     render_topbar("Claim Verification", "Local DeBERTa · passage-level predictions")
@@ -204,26 +220,41 @@ def render_claim_verification():
             label_visibility="collapsed",
         )
         count_col, button_col = st.columns([1, 1.4])
+        is_running = bool(st.session_state.get("claim_verification_in_flight", False))
         with count_col:
-            top_k = st.selectbox("Passages", [5, 10, 15, 20], index=1, key="claim_top_k")
+            top_k = st.selectbox(
+                "Passages",
+                [5, 10, 15, 20],
+                index=1,
+                key="claim_top_k",
+                disabled=is_running,
+            )
         with button_col:
             st.markdown('<div style="height:1.55rem;"></div>', unsafe_allow_html=True)
             verify_clicked = st.button(
-                "Retrieve and classify evidence",
+                "Verifying evidence..." if is_running else "Retrieve and classify evidence",
                 key="claim_search_btn",
                 type="primary",
                 use_container_width=True,
+                disabled=is_running,
+                on_click=_start_claim_verification,
             )
+        loading_placeholder = st.empty()
 
-    if verify_clicked:
+    if verify_clicked or is_running:
         st.session_state.pop("claim_results", None)
         st.session_state.pop("claim_error", None)
         if not claim.strip():
+            st.session_state["claim_verification_in_flight"] = False
+            loading_placeholder.empty()
             st.warning("Enter a claim first.")
         else:
             try:
-                with st.spinner("Retrieving passages from the local corpus..."):
-                    retrieved = search_research_library(claim.strip(), top_k=top_k)
+                _render_loading_indicator(
+                    loading_placeholder,
+                    "Retrieving passages from the local corpus...",
+                )
+                retrieved = search_research_library(claim.strip(), top_k=top_k)
                 st.session_state.claim_text = claim.strip()
                 if not retrieved:
                     st.session_state.claim_results = {
@@ -243,15 +274,21 @@ def render_claim_verification():
                         ),
                     }
                 else:
-                    with st.spinner(
+                    _render_loading_indicator(
+                        loading_placeholder,
                         "Checking passage relevance and classifying relevant passages "
-                        "with the local DeBERTa verifier..."
-                    ):
-                        st.session_state.claim_results = classify_evidence(
-                            claim.strip(), retrieved
-                        )
+                        "with the local DeBERTa verifier...",
+                    )
+                    st.session_state.claim_results = classify_evidence(
+                        claim.strip(), retrieved
+                    )
             except Exception as exc:
                 st.session_state.claim_error = str(exc)
+            finally:
+                loading_placeholder.empty()
+                st.session_state["claim_verification_in_flight"] = False
+                if is_running:
+                    st.rerun()
 
     if st.session_state.get("claim_error"):
         st.error(f"Claim verification could not complete: {st.session_state.claim_error}")
