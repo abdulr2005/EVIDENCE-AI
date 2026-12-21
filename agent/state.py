@@ -64,6 +64,8 @@ class AgentState(TypedDict, total=False):
     insufficient_evidence: list[EvidenceItem]
 
     sufficient_evidence: bool
+    sufficiency_status: str
+    uncovered_terms: list[str]
 
     final_report: str
     sources: list[EvidenceItem]

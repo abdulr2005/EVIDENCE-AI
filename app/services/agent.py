@@ -60,6 +60,8 @@ def run_research_query(
     history: Optional[list[dict]] = None,
     use_external_search: bool = False,
     structured_output: Optional[bool] = None,
+    sufficiency_status: Optional[str] = None,
+    uncovered_terms: Optional[list[str]] = None,
 ) -> dict:
     """Run a research query through the agent workflow."""
     if not research_question or not research_question.strip():
@@ -80,6 +82,10 @@ def run_research_query(
         initial_state["use_external_search"] = True
     if structured_output:
         initial_state["structured_output"] = True
+    if sufficiency_status:
+        initial_state["sufficiency_status"] = str(sufficiency_status)
+    if uncovered_terms:
+        initial_state["uncovered_terms"] = list(uncovered_terms)
 
     try:
         return agent.invoke(initial_state)
@@ -97,6 +103,8 @@ def run_research_query_stream(
     structured_output: Optional[bool] = None,
     external_evidence: Optional[list[dict]] = None,
     request_id: Optional[str] = None,
+    sufficiency_status: Optional[str] = None,
+    uncovered_terms: Optional[list[str]] = None,
 ):
     """Stream a research query through the LangGraph workflow.
 
@@ -131,6 +139,10 @@ def run_research_query_stream(
         initial_state["external_evidence"] = external_evidence
     if request_id:
         initial_state["request_id"] = request_id
+    if sufficiency_status:
+        initial_state["sufficiency_status"] = str(sufficiency_status)
+    if uncovered_terms:
+        initial_state["uncovered_terms"] = list(uncovered_terms)
 
     def _events():
         accumulated: dict = {}

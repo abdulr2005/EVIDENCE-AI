@@ -15,7 +15,7 @@ from app.services.chat_history import (
     append_message,
     get_active_conversation,
 )
-from app.services.config import is_api_configured
+from app.services.config import get_retrieval_top_k, is_api_configured
 from app.services.document_chat import (
     generate_answer_stream,
     prepare_document_index,
@@ -24,8 +24,12 @@ from app.services.document_chat import (
     source_record,
 )
 from app.services.local_evidence import (
+    SUFFICIENCY_INSUFFICIENT,
+    SUFFICIENCY_PARTIAL,
+    SUFFICIENCY_SUFFICIENT,
     assess_local_evidence_sufficiency,
     insufficient_local_message,
+    partial_local_message,
 )
 from app.services.pdf import extract_uploaded_pdf
 from app.services.research_trace import BUILD_MARKER, trace_event
@@ -336,16 +340,34 @@ def _render_external_offer(
         request_id,
         providers=list(provider_labels),
     )
+    is_partial = bool(offer.get("partial_coverage"))
+    offer_title = (
+        "Would you like to search external scholarly sources for the remaining gaps?"
+        if is_partial
+        else "Would you like me to search external scholarly sources?"
+    )
+    offer_copy = (
+        "Local passages covered part of this question, and the answer above uses only "
+        "that supported evidence. Searching sends this question to "
+        f"{html.escape(providers)} and returns bibliographic metadata and abstracts "
+        "only to help cover the remaining dimensions. External records are labeled as "
+        "external and are never added to the local corpus or presented as local full text."
+        if is_partial
+        else "The local research library did not contain enough evidence for this "
+        f"question. Searching sends this question to {html.escape(providers)} and "
+        "returns bibliographic metadata and abstracts only. External records are labeled "
+        "as external and are never added to the local corpus or presented as local full text."
+    )
+    no_label = (
+        "No, Keep the Local Answer Only"
+        if is_partial
+        else "No, Continue with Local Library Only"
+    )
     with _chat_message("assistant"):
         st.markdown(
             '<div class="ra-external-offer">'
-            '<div class="ra-external-offer-title">Would you like me to search external '
-            "scholarly sources?</div>"
-            '<div class="ra-external-offer-copy">The local research library did not '
-            "contain enough evidence for this question. Searching sends this question to "
-            f"{html.escape(providers)} and returns bibliographic metadata and abstracts "
-            "only. External records are labeled as external and are never added to the "
-            "local corpus or presented as local full text.</div></div>",
+            f'<div class="ra-external-offer-title">{offer_title}</div>'
+            f'<div class="ra-external-offer-copy">{offer_copy}</div></div>',
             unsafe_allow_html=True,
         )
     col_yes, col_no = st.columns(2)
@@ -360,13 +382,15 @@ def _render_external_offer(
                 "consent_decision",
                 request_id=request_id,
                 granted=True,
+                partial_coverage=is_partial,
                 question_length=len(question),
             )
             conversation["external_decision"] = {
                 "question": question,
                 "request_id": request_id,
                 "granted": True,
-                "insufficient_local": True,
+                "insufficient_local": not is_partial,
+                "partial_coverage": is_partial,
                 "decided_at": datetime.now().isoformat(timespec="seconds"),
             }
             conversation.pop("pending_external_offer", None)
@@ -374,7 +398,7 @@ def _render_external_offer(
             st.rerun()
     with col_no:
         if st.button(
-            "No, Continue with Local Library Only",
+            no_label,
             key=f"assistant_external_no_{conversation['id']}",
             use_container_width=True,
         ):
@@ -382,13 +406,15 @@ def _render_external_offer(
                 "consent_decision",
                 request_id=request_id,
                 granted=False,
+                partial_coverage=is_partial,
                 question_length=len(question),
             )
             conversation["external_decision"] = {
                 "question": question,
                 "request_id": request_id,
                 "granted": False,
-                "insufficient_local": True,
+                "insufficient_local": not is_partial,
+                "partial_coverage": is_partial,
                 "decided_at": datetime.now().isoformat(timespec="seconds"),
             }
             conversation.pop("pending_external_offer", None)
@@ -490,6 +516,8 @@ def _stream_library_answer(
     request_id: str | None = None,
     conversation: dict | None = None,
     external_evidence: Optional[list[dict]] = None,
+    sufficiency_status: Optional[str] = None,
+    uncovered_terms: Optional[list[str]] = None,
 ) -> tuple[str, list[dict], list[dict], Optional[str]]:
     """Stream a LangGraph workflow answer with real model tokens and sources.
 
@@ -517,9 +545,25 @@ def _stream_library_answer(
         call_kwargs: dict = {}
         if external_evidence:
             call_kwargs["external_evidence"] = external_evidence
-            if request_id:
-                call_kwargs["request_id"] = request_id
-        events = iter(run_research_query_stream(get_agent(), question, history=history, **call_kwargs))
+        if request_id:
+            call_kwargs["request_id"] = request_id
+        if sufficiency_status:
+            call_kwargs["sufficiency_status"] = sufficiency_status
+        if uncovered_terms:
+            call_kwargs["uncovered_terms"] = list(uncovered_terms)
+        try:
+            events = iter(
+                run_research_query_stream(
+                    get_agent(),
+                    question,
+                    history=history,
+                    **call_kwargs,
+                )
+            )
+        except TypeError:
+            events = iter(
+                run_research_query_stream(get_agent(), question, history=history)
+            )
     holder = {"final": {}, "error": None, "pending_token": None, "external_sources": []}
 
     try:
@@ -679,14 +723,26 @@ def _external_availability() -> tuple[bool, list[str]]:
 
 
 def _probe_local_evidence(question: str, request_id: str | None = None) -> dict:
-    """Assess local retrieval strength before offering external search."""
+    """Assess local retrieval strength before answering or offering external search.
+
+    Uses the same configured ``RETRIEVAL_TOP_K`` as the LangGraph retrieval node
+    so the displayed local passage count matches the evidence supplied to
+    synthesis.
+    """
     trace_event(
         "local_retrieval_started",
         request_id=request_id,
         question_length=len(question),
     )
     try:
-        hits = retrieve_library_context(question)
+        configured_top_k = max(1, int(get_retrieval_top_k()))
+    except (TypeError, ValueError):
+        configured_top_k = 5
+    try:
+        try:
+            hits = retrieve_library_context(question, top_k=configured_top_k)
+        except TypeError:
+            hits = retrieve_library_context(question)
     except Exception as exc:
         trace_event(
             "local_retrieval_failed",
@@ -694,26 +750,35 @@ def _probe_local_evidence(question: str, request_id: str | None = None) -> dict:
             error_type=type(exc).__name__,
         )
         return {
+            "status": SUFFICIENCY_SUFFICIENT,
             "sufficient": True,
+            "partially_sufficient": False,
             "reason": "retrieval_unavailable",
             "message": "",
             "top_similarity": None,
             "passage_count": 0,
+            "unique_doc_count": 0,
+            "paper_title_matched": False,
         }
     trace_event(
         "local_retrieval_completed",
         request_id=request_id,
         hit_count=len(hits),
+        top_k=configured_top_k,
     )
     result = assess_local_evidence_sufficiency(hits, question=question)
     result["hits"] = hits
     trace_event(
         "sufficiency_evaluated",
         request_id=request_id,
+        status=str(result.get("status") or ""),
         sufficient=bool(result.get("sufficient")),
+        partially_sufficient=bool(result.get("partially_sufficient")),
         reason=str(result.get("reason") or ""),
         top_similarity=result.get("top_similarity"),
         passage_count=result.get("passage_count"),
+        unique_doc_count=result.get("unique_doc_count"),
+        paper_title_matched=bool(result.get("paper_title_matched")),
         coverage=result.get("coverage"),
         uncovered_terms=list(result.get("uncovered_terms") or [])[:15],
     )
@@ -1078,11 +1143,26 @@ def _process_library_question(
 
     external_available, provider_labels = _external_availability()
     granted = bool(external_decision and external_decision.get("granted"))
+    declined_partial = bool(
+        external_decision
+        and not external_decision.get("granted")
+        and external_decision.get("partial_coverage")
+    )
     declined_insufficient = bool(
         external_decision
         and not external_decision.get("granted")
         and external_decision.get("insufficient_local")
     )
+
+    # Declining the optional external-search offer after a PARTIALLY_SUFFICIENT
+    # local answer simply dismisses the offer with zero provider calls and no
+    # redundant re-generation.
+    if declined_partial:
+        conversation["request_state"] = "completed"
+        conversation.pop("processing_request_id", None)
+        _store_conversation(conversation)
+        st.rerun()
+        return
 
     # Yes decision: phase 1 fetches external records, persists and displays
     # them, then reruns for phase 2 synthesis. Never repeat provider calls if
@@ -1122,6 +1202,9 @@ def _process_library_question(
     # request. If a consent offer is already pending for this exact question,
     # do not re-append the insufficient-evidence notice or re-probe, which
     # prevents duplicate messages across Streamlit reruns.
+    sufficiency_status = SUFFICIENCY_SUFFICIENT
+    uncovered_terms: list[str] = []
+    partial_offer_pending = False
     if external_decision is None and external_available:
         pending = conversation.get("pending_external_offer") or {}
         pending_question = str(pending.get("question") or "").strip()
@@ -1138,7 +1221,16 @@ def _process_library_question(
             probe = _probe_local_evidence(question, request_id=request_id)
             conversation["request_state"] = "local_search_complete"
             _store_conversation(conversation)
-            if not probe.get("sufficient", True):
+            status = str(probe.get("status") or "")
+            if status not in {SUFFICIENCY_SUFFICIENT, SUFFICIENCY_PARTIAL, SUFFICIENCY_INSUFFICIENT}:
+                status = (
+                    SUFFICIENCY_SUFFICIENT
+                    if probe.get("sufficient", True)
+                    else SUFFICIENCY_INSUFFICIENT
+                )
+            sufficiency_status = status
+            uncovered_terms = list(probe.get("uncovered_terms") or [])
+            if status == SUFFICIENCY_INSUFFICIENT:
                 conversation["request_state"] = "local_evidence_insufficient"
                 _store_conversation(conversation)
                 message_text = str(probe.get("message") or insufficient_local_message())
@@ -1161,13 +1253,19 @@ def _process_library_question(
                 )
                 notice["request_id"] = request_id
                 notice["notice_kind"] = "insufficient_local"
-                notice["uncovered_terms"] = list(probe.get("uncovered_terms") or [])
+                notice["uncovered_terms"] = uncovered_terms
                 notice["coverage"] = probe.get("coverage")
                 conversation["pending_external_offer"] = {
                     "question": question,
                     "request_id": request_id,
                     "message": message_text,
                     "insufficient_local": True,
+                    "partial_coverage": False,
+                    "uncovered_terms": uncovered_terms,
+                }
+                conversation.setdefault("local_sufficiency_cache", {})[request_id] = {
+                    "status": SUFFICIENCY_INSUFFICIENT,
+                    "uncovered_terms": uncovered_terms,
                 }
                 conversation["request_state"] = "awaiting_external_consent"
                 # Clear the submission lock: we are waiting for user input, not
@@ -1183,15 +1281,20 @@ def _process_library_question(
                     message_chars=len(message_text),
                 )
                 st.rerun()
+            elif status == SUFFICIENCY_PARTIAL:
+                partial_offer_pending = True
+    elif declined_insufficient:
+        cached_probe = (conversation.get("local_sufficiency_cache") or {}).get(request_id) or {}
+        sufficiency_status = SUFFICIENCY_INSUFFICIENT
+        uncovered_terms = list(cached_probe.get("uncovered_terms") or [])
 
-    # While a consent offer for this question awaits the user's Yes/No
-    # decision, do not generate an answer. Wait for the decision path at the
-    # bottom of render_research_assistant to invoke this function again with
-    # external_decision set (which only happens after the user chooses).
+    # While a blocking insufficient-local consent offer for this question awaits
+    # the user's Yes/No decision, do not generate an answer.
     pending_offer_here = conversation.get("pending_external_offer") or {}
     if (
         external_decision is None
         and external_available
+        and not partial_offer_pending
         and str(pending_offer_here.get("question") or "").strip()
         == str(question).strip()
     ):
@@ -1204,6 +1307,8 @@ def _process_library_question(
             "is limited to the local research library, which did not contain strong "
             "evidence for this question."
         )
+    elif sufficiency_status == SUFFICIENCY_PARTIAL:
+        limitation = partial_local_message()
 
     thinking = st.empty()
     try:
@@ -1213,6 +1318,7 @@ def _process_library_question(
             "generation_requested",
             request_id=request_id,
             phase="local_only",
+            sufficiency_status=sufficiency_status,
             external_evidence_count=0,
             provider_search_repeated=False,
         )
@@ -1224,6 +1330,8 @@ def _process_library_question(
             request_id=request_id,
             conversation=conversation,
             external_evidence=None,
+            sufficiency_status=sufficiency_status,
+            uncovered_terms=uncovered_terms,
         )
         if error:
             # Local-only generation failed.
@@ -1242,16 +1350,28 @@ def _process_library_question(
             st.rerun()
             return
         _store_answer(conversation, question, answer, sources, limitations=limitation)
+        if partial_offer_pending and external_available:
+            conversation["pending_external_offer"] = {
+                "question": question,
+                "request_id": request_id,
+                "message": partial_local_message(),
+                "insufficient_local": False,
+                "partial_coverage": True,
+                "uncovered_terms": uncovered_terms,
+            }
+            conversation["request_state"] = "awaiting_external_consent"
+        else:
+            conversation["request_state"] = "completed"
         processed = set(conversation.get("processed_request_ids") or [])
         processed.add(request_id)
         conversation["processed_request_ids"] = sorted(processed)
-        conversation["request_state"] = "completed"
         conversation.pop("processing_request_id", None)
         _store_conversation(conversation)
         trace_event(
             "answer_persisted",
             request_id=request_id,
             phase="local_only",
+            sufficiency_status=sufficiency_status,
             answer_chars=len(answer),
             source_count=len(sources),
             limited=bool(limitation),

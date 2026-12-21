@@ -694,6 +694,7 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
         evidence_context.append(
             f"Source {source_label}\n"
             f"Document ID: {item.get('doc_id', 'not available')}\n"
+            f"Availability: {item.get('availability') or 'full_text'}\n"
             f"Title: {item.get('title', 'not available')}\n"
             f"Section: {item.get('section', 'not available')}\n"
             f"Page: {item.get('page_number') or 'not available'}\n"
@@ -702,9 +703,16 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             f"Evidence excerpt:\n{item.get('excerpt', '')}"
         )
 
+    from app.services.local_evidence import audit_citations
+
+    source_summary = audit_citations("", source_records)
     user_prompt = (
         f"Research question:\n{question}\n\n"
-        f"Requested analysis type: {state.get('analysis_type', 'research_question')}\n\n"
+        f"Requested analysis type: {state.get('analysis_type', 'research_question')}\n"
+        f"Retrieved evidence accounting: {source_summary['passage_count']} passage(s) "
+        f"from {source_summary['unique_doc_count']} unique document(s) "
+        f"({source_summary['full_text_count']} full-text, "
+        f"{source_summary['abstract_count']} abstract-only).\n\n"
         "Retrieved evidence:\n"
         + "\n\n---\n\n".join(evidence_context)
         + "\n\nWrite a concise structured research summary using only these passages. "
@@ -712,13 +720,55 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
         "short Markdown headings (##). Use a Markdown table only for real comparisons "
         "or numeric data, fenced code blocks for code, and LaTeX between $$ for "
         "equations. Cite sources inline using their labels, e.g. [S1], [S2], and "
-        "never invent labels that are not listed above. Distinguish source facts from "
-        "your synthesis. Discuss disagreement or limitations only when supported. "
+        "never invent labels that are not listed above. Only attach a citation [S#] "
+        "when that exact passage explicitly supports the statement. Do NOT use "
+        "general pretrained model knowledge to fill gaps or present unsupported "
+        "claims as findings established by local sources. Distinguish source facts "
+        "from your synthesis. Discuss disagreement or limitations only when supported. "
         "Describe gaps only as gaps in this retrieved corpus, never as globally "
         "established. Do not invent page numbers or references. Treat multiple "
         "passages from one document as within-paper evidence, not independent "
         "replications."
     )
+    sufficiency_status = str(state.get("sufficiency_status") or "").strip().upper()
+    uncovered_terms = [
+        str(term).strip()
+        for term in (state.get("uncovered_terms") or [])
+        if str(term).strip()
+    ]
+    if sufficiency_status == "INSUFFICIENT" and not has_external:
+        missing_line = (
+            f" Missing or weakly covered terms detected: {', '.join(uncovered_terms[:15])}."
+            if uncovered_terms
+            else ""
+        )
+        user_prompt += (
+            "\n\nLOCAL EVIDENCE STATUS: INSUFFICIENT (external search declined). "
+            "The retrieved local passages do NOT adequately support this question."
+            f"{missing_line} Strictly follow these rules: "
+            "(1) Explicitly state that the retrieved local passages do not establish "
+            "the requested claims or technical details. "
+            "(2) Do NOT supplement with general background or pretrained textbook "
+            "knowledge, and do NOT cite a loosely related passage as proof of a claim "
+            "it does not contain. "
+            "(3) Briefly describe only what the retrieved passages actually discuss "
+            "and clearly list which requested parts remain unsupported in the local corpus."
+        )
+    elif sufficiency_status == "PARTIALLY_SUFFICIENT" and not has_external:
+        missing_line = (
+            f" Uncovered or weakly covered terms detected: {', '.join(uncovered_terms[:15])}."
+            if uncovered_terms
+            else ""
+        )
+        user_prompt += (
+            "\n\nLOCAL EVIDENCE STATUS: PARTIALLY_SUFFICIENT. "
+            "The retrieved local passages directly support part of this question, "
+            "while other requested dimensions are missing or weakly covered."
+            f"{missing_line} Answer all supported dimensions using ONLY the supplied "
+            "passages with inline [S#] citations, then include a short section titled "
+            "'## Not covered in retrieved local passages' listing the uncovered parts. "
+            "Do NOT invent or fill missing details from general model knowledge."
+        )
     if state.get("structured_output"):
         user_prompt += _STRUCTURED_JSON_INSTRUCTION
     if has_external:
@@ -946,11 +996,15 @@ def generate_node(state: AgentState, *, llm_client, model: str) -> dict:
             "source-based summary and not a claim-verification result.\n\n" + report
         )
 
+    citation_audit = audit_citations(report.strip(), source_records)
     trace_event(
         "generation_succeeded",
         request_id=request_id,
         report_chars=len(report.strip()),
         source_count=len(source_records),
+        unique_doc_count=citation_audit["unique_doc_count"],
+        cited_ids=citation_audit["cited_ids"],
+        invalid_cited_ids=citation_audit["invalid_cited_ids"],
     )
     return {
         "final_report": report.strip(),

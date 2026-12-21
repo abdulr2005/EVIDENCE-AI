@@ -324,6 +324,49 @@ def sources_to_html(sources: Iterable[Any]) -> str:
     return f'<div class="source-card-list">{cards}</div>'
 
 
+def _source_accounting_caption(sources: list[Any]) -> str:
+    """Summarize passage count, unique papers, and availability honestly."""
+    if not sources:
+        return ""
+    doc_keys: set[str] = set()
+    abstract_count = 0
+    full_text_count = 0
+    meta_count = 0
+    for idx, item in enumerate(sources):
+        if isinstance(item, SourceRecord):
+            doc_id = str(item.doc_id or "").strip()
+            title = str(item.title or "").strip().lower()
+            availability = str(item.availability or "")
+        elif isinstance(item, dict):
+            doc_id = str(item.get("doc_id") or "").strip()
+            title = str(item.get("title") or "").strip().lower()
+            availability = str(item.get("availability") or "")
+        else:
+            doc_id, title, availability = "", "", ""
+        doc_keys.add(f"doc:{doc_id}" if doc_id else (f"title:{title}" if title else f"idx:{idx}"))
+        if availability == "abstract":
+            abstract_count += 1
+        elif availability == "full_text":
+            full_text_count += 1
+        elif availability == "metadata_only":
+            meta_count += 1
+    n_passages = len(sources)
+    n_papers = len(doc_keys)
+    passage_word = "passage" if n_passages == 1 else "passages"
+    paper_word = "paper" if n_papers == 1 else "papers"
+    parts = [f"{n_passages} {passage_word} from {n_papers} unique {paper_word}"]
+    detail_bits = []
+    if full_text_count:
+        detail_bits.append(f"{full_text_count} full text")
+    if abstract_count:
+        detail_bits.append(f"{abstract_count} abstract only")
+    if meta_count:
+        detail_bits.append(f"{meta_count} metadata only")
+    if detail_bits:
+        parts.append(", ".join(detail_bits))
+    return " · ".join(parts)
+
+
 def render_sources_panel(
     sources: Iterable[Any],
     turn_index: int = 0,
@@ -342,7 +385,10 @@ def render_sources_panel(
     if not source_list:
         return
     title = f"{label} ({len(source_list)})" if label else f"Sources ({len(source_list)})"
+    accounting = _source_accounting_caption(source_list)
     with st.expander(title, expanded=expanded):
+        if accounting:
+            st.caption(accounting)
         st.markdown(sources_to_html(source_list), unsafe_allow_html=True)
 
 
