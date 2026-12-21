@@ -35,8 +35,14 @@ def evaluate_recall_at_k(client, index, chunks, cases=EVALUATION_CASES, k=5):
 
 
 if __name__ == "__main__":
-    index_dir = os.getenv("FAISS_INDEX_PATH", "artifacts/faiss_index")
-    index, stored_chunks = load_vector_store(index_dir)
+    from dotenv import load_dotenv
+    from ingestion.index_versioning import resolve_active_index_path
+
+    load_dotenv()
+    index_dir = resolve_active_index_path(
+        os.getenv("FAISS_INDEX_PATH", "artifacts/faiss_index")
+    )
+    index, stored_chunks = load_vector_store(str(index_dir))
     report = evaluate_recall_at_k(
         initialize_embedding_client(), index, stored_chunks, k=5
     )

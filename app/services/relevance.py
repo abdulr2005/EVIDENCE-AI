@@ -108,7 +108,11 @@ def _content_tokens(text: str) -> set[str]:
 
 
 def _normalize_entity(token: str) -> str:
-    return token.casefold().replace("-", "")
+    cleaned = token.casefold().replace("-", "")
+    # Normalize pluralized uppercase acronyms (e.g. "CNNs" -> "cnn", "RNNs" -> "rnn").
+    if len(token) >= 3 and token.endswith("s") and token[:-1].isupper():
+        return cleaned[:-1]
+    return cleaned
 
 
 def extract_entities(text: str) -> set[str]:
@@ -160,6 +164,212 @@ def _semantic_hint(value) -> float | None:
     if not math.isfinite(numeric):
         return None
     return numeric
+
+
+_COMPARATIVE_FRAMING_RE = re.compile(
+    r"^(?:(?:the|this)\s+)?(?:paper|study|article|work|authors?|results?|experiments?|analysis|findings?|research|report|evidence)\s+"
+    r"(?:also\s+)?(?:demonstrates?|shows?|finds?|found|suggests?|indicates?|proves?|reports?|concludes?|argues?|claims?|confirms?|reveals?)\s+"
+    r"(?:that\s+)?",
+    re.IGNORECASE,
+)
+
+_COMPARATIVE_PATTERNS = (
+    # "A outperforms B", "A exceed(s) B"
+    re.compile(
+        r"^(?P<left>.+?)\s+(?:consistently\s+|significantly\s+|substantially\s+|generally\s+|always\s+|often\s+)?"
+        r"(?P<verb>outperforms?|outperformed|outperforming|exceeds?|exceeded|exceeding)\s+(?P<right>.+?)(?:[.!?;]|$)",
+        re.IGNORECASE,
+    ),
+    # "A is/are/has/achieved better/higher/lower/worse ... than B"
+    re.compile(
+        r"^(?P<left>.+?)\s+(?:is|are|was|were|has|have|had|achieves?|achieved|shows?|showed|yields?|yielded|offers?|offered|provides?|provided)?\s*"
+        r"(?:consistently\s+|significantly\s+|substantially\s+|generally\s+|always\s+|often\s+|slightly\s+|modestly\s+)?"
+        r"(?P<verb>(?:better|worse|higher|lower|greater|less|more|fewer)(?:\s+[\w-]+){0,6}\s+than)\s+(?P<right>.+?)(?:[.!?;]|$)",
+        re.IGNORECASE,
+    ),
+    # "A is superior/inferior to B"
+    re.compile(
+        r"^(?P<left>.+?)\s+(?:is|are|was|were|appears?\s+to\s+be|proves?\s+to\s+be)?\s*"
+        r"(?:consistently\s+|significantly\s+|substantially\s+)?"
+        r"(?P<verb>(?:superior|inferior)\s+to)\s+(?P<right>.+?)(?:[.!?;]|$)",
+        re.IGNORECASE,
+    ),
+    # "A compared with/to B"
+    re.compile(
+        r"^(?P<left>.+?)\s+(?P<verb>compared\s+(?:with|to))\s+(?P<right>.+?)(?:[.!?;]|$)",
+        re.IGNORECASE,
+    ),
+)
+
+_TRAILING_CONTEXT_RE = re.compile(
+    r"\s+(?:in|on|for|at|during|across|under|with|when|using|regarding|among|within|over|by|from)\s+.+$",
+    re.IGNORECASE,
+)
+
+_GENERIC_CONCEPT_QUALIFIERS = frozenset({
+    "model", "models", "architecture", "architectures", "baseline", "baselines",
+    "method", "methods", "approach", "approaches", "system", "systems",
+    "algorithm", "algorithms", "framework", "frameworks", "variant", "variants",
+    "based", "style", "type", "types",
+})
+
+# Common scientific/ML acronym alias groups (normalized lowercase, singular).
+_CONCEPT_ALIAS_GROUPS: tuple[tuple[str, ...], ...] = (
+    ("cnn", "convolutional neural network", "convnet"),
+    ("rnn", "recurrent neural network"),
+    ("lstm", "long short term memory"),
+    ("aeeg", "amplitude integrated eeg"),
+    ("eeg", "electroencephalogram", "electroencephalography"),
+    ("crf", "conditional random field"),
+    ("mrf", "markov random field"),
+    ("mri", "magnetic resonance imaging"),
+    ("ct", "computed tomography"),
+    ("transformer", "vision transformer", "vit"),
+)
+
+
+def _normalize_phrase(text: str) -> str:
+    cleaned = _normalize_unicode(text).casefold()
+    cleaned = re.sub(r"[-_\u2010-\u2015\u2212]+", " ", cleaned)
+    cleaned = re.sub(r"[^\w\s]", " ", cleaned)
+    return " ".join(cleaned.split())
+
+
+def _singularize_word(word: str) -> str:
+    if len(word) <= 3:
+        return word
+    if word.endswith("ies") and len(word) > 4:
+        return word[:-3] + "y"
+    if word.endswith("es") and len(word) > 4 and word[:-2].endswith(("sh", "ch", "x", "z", "s")):
+        return word[:-2]
+    if word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def _normalize_concept_phrase(raw: str) -> str:
+    """Trim framing/trailing context and generic model nouns, normalizing case & plurals."""
+    phrase = _TRAILING_CONTEXT_RE.sub("", str(raw or "").strip()).strip(" ,.;:")
+    words = _normalize_phrase(phrase).split()
+    while words and words[0] in {"a", "an", "the", "both"}:
+        words.pop(0)
+    # Strip trailing generic architecture qualifiers only when another token remains.
+    while len(words) > 1 and words[-1] in _GENERIC_CONCEPT_QUALIFIERS:
+        words.pop()
+    normalized = " ".join(_singularize_word(w) for w in words if w)
+    return normalized
+
+
+def _expand_concept_aliases(concept: str) -> set[str]:
+    """Return normalized concept phrase plus any known scientific acronym/name aliases."""
+    aliases = {concept} if concept else set()
+    for group in _CONCEPT_ALIAS_GROUPS:
+        if concept in group:
+            aliases.update(group)
+    return aliases
+
+
+def _phrase_matches_text(concept: str, text_norm: str, text_words_singular: set[str]) -> bool:
+    """Check whether a normalized concept (or one of its aliases) appears in text."""
+    if not concept:
+        return False
+    aliases = _expand_concept_aliases(concept)
+    text_singular_phrase = " ".join(_singularize_word(w) for w in text_norm.split())
+    for alias in aliases:
+        if not alias:
+            continue
+        alias_words = alias.split()
+        if len(alias_words) == 1:
+            if alias in text_words_singular:
+                return True
+            # Also match hyphenated/compound variants like "transformer-based".
+            if re.search(rf"\b{re.escape(alias)}\b", text_singular_phrase):
+                return True
+        else:
+            if re.search(rf"\b{re.escape(alias)}\b", text_singular_phrase):
+                return True
+    # Fallback for multi-word concepts not matched verbatim (e.g.
+    # "long-term conventional eeg monitoring" vs "long-term monitoring by conventional eeg"):
+    # require all distinguishing content words of the concept to appear in the passage.
+    concept_words = [
+        w for w in concept.split()
+        if w not in _STOPWORDS and w not in _GENERIC_CONCEPT_QUALIFIERS and len(w) > 1
+    ]
+    if len(concept_words) >= 2:
+        # Exclude single-letter/identifier conflicts naturally by requiring all words.
+        return all(w in text_words_singular for w in concept_words)
+    return False
+
+
+def assess_comparative_claim(claim: str, passage: str) -> dict:
+    """Detect comparative claims and check whether the passage addresses both sides.
+
+    Keeps comparative-coverage checking separate from topical relevance and
+    named-entity extraction so lowercase spelled-out concepts (e.g.
+    "convolutional neural networks" vs "transformer models") and acronym aliases
+    ("CNNs" vs "Transformers") behave consistently.
+    """
+    claim_text = _normalize_unicode(claim).strip()
+    stripped = _COMPARATIVE_FRAMING_RE.sub("", claim_text).strip()
+    # Strip trailing clauses after commas like ", though ..." when locating comparison terms.
+    core = re.split(r",\s*(?:though|although|however|while|whereas|but)\b", stripped, maxsplit=1)[0].strip()
+
+    left_term = ""
+    right_term = ""
+    comparator = ""
+    for pattern in _COMPARATIVE_PATTERNS:
+        match = pattern.match(core)
+        if not match:
+            continue
+        cand_left = _normalize_concept_phrase(match.group("left"))
+        cand_right = _normalize_concept_phrase(match.group("right"))
+        if cand_left and cand_right and cand_left != cand_right:
+            left_term = cand_left
+            right_term = cand_right
+            comparator = " ".join(match.group("verb").lower().split())
+            break
+
+    if not left_term or not right_term:
+        return {
+            "is_comparative": False,
+            "comparator": None,
+            "left_term": None,
+            "right_term": None,
+            "left_matched": False,
+            "right_matched": False,
+            "missing_terms": [],
+            "both_matched": False,
+            "reason": "",
+        }
+
+    passage_norm = _normalize_phrase(passage)
+    passage_words_singular = {_singularize_word(w) for w in passage_norm.split() if w}
+    left_matched = _phrase_matches_text(left_term, passage_norm, passage_words_singular)
+    right_matched = _phrase_matches_text(right_term, passage_norm, passage_words_singular)
+    missing: list[str] = []
+    if not left_matched:
+        missing.append(left_term)
+    if not right_matched:
+        missing.append(right_term)
+    both_matched = left_matched and right_matched
+    reason = ""
+    if not both_matched:
+        missing_str = ", ".join(missing)
+        reason = (
+            f"Comparative claim ({left_term} {comparator} {right_term}) is missing "
+            f"comparator coverage in the passage: missing {missing_str}."
+        )
+    return {
+        "is_comparative": True,
+        "comparator": comparator,
+        "left_term": left_term,
+        "right_term": right_term,
+        "left_matched": left_matched,
+        "right_matched": right_matched,
+        "missing_terms": missing,
+        "both_matched": both_matched,
+        "reason": reason,
+    }
 
 
 def assess_passage_relevance(
@@ -264,6 +474,19 @@ def assess_passage_relevance(
             status = "irrelevant"
             reason = "Passage shares too little scientific subject matter with the claim."
 
+    comparative = assess_comparative_claim(claim_text, passage_text)
+    if (
+        not entity_conflict
+        and status != "relevant"
+        and comparative["is_comparative"]
+        and comparative["both_matched"]
+    ):
+        status = "relevant"
+        reason = (
+            "Passage addresses both sides of the comparative claim "
+            f"({comparative['left_term']} vs. {comparative['right_term']})."
+        )
+
     semantic_signal = 0.0 if semantic is None else _clamp((semantic - 0.4) / 0.5)
     topic_signal = _clamp(coverage / 0.5)
     entity_signal = 1.0 if shared_subjects else 0.0
@@ -280,6 +503,7 @@ def assess_passage_relevance(
         "conflicting_entities": (
             sorted(passage_subjects - claim_subjects) if entity_conflict else []
         ),
+        "comparative_check": comparative,
     }
 
 

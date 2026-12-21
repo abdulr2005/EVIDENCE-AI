@@ -3,6 +3,12 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
+from app.services.session_safety import (
+    MAX_CONVERSATIONS,
+    MAX_MESSAGES_PER_CONVERSATION,
+    sanitize_conversations,
+)
+
 
 CONVERSATIONS_KEY = "workspace_conversations"
 ACTIVE_CONVERSATION_KEY = "active_workspace_conversation"
@@ -24,17 +30,20 @@ def create_conversation(session_state) -> dict:
         "attachment_nonce": 0,
         "include_library": False,
     }
-    conversations = list(session_state.get(CONVERSATIONS_KEY, []))
+    conversations = sanitize_conversations(session_state.get(CONVERSATIONS_KEY))
     conversations.append(conversation)
+    if len(conversations) > MAX_CONVERSATIONS:
+        conversations = conversations[-MAX_CONVERSATIONS:]
     session_state[CONVERSATIONS_KEY] = conversations
     session_state[ACTIVE_CONVERSATION_KEY] = conversation["id"]
     return conversation
 
 
 def get_conversations(session_state) -> list[dict]:
-    conversations = session_state.get(CONVERSATIONS_KEY)
-    if not isinstance(conversations, list):
-        conversations = []
+    raw_conversations = session_state.get(CONVERSATIONS_KEY)
+    conversations = sanitize_conversations(raw_conversations)
+    if conversations != raw_conversations:
+        session_state[CONVERSATIONS_KEY] = conversations
     if not conversations:
         create_conversation(session_state)
         conversations = session_state[CONVERSATIONS_KEY]
@@ -83,6 +92,11 @@ def append_message(
     *,
     sources: list[dict] | None = None,
     error: bool = False,
+    structured: dict | None = None,
+    language: str | None = None,
+    info_notice: bool = False,
+    title: str | None = None,
+    limitations: str | None = None,
 ) -> dict:
     if role not in {"user", "assistant"}:
         raise ValueError("Message role must be user or assistant.")
@@ -101,7 +115,19 @@ def append_message(
         "error": bool(error),
         "created_at": _now(),
     }
+    if structured is not None:
+        message["structured"] = structured
+    if language in {"en", "ar", "mixed"}:
+        message["language"] = language
+    if info_notice:
+        message["info_notice"] = True
+        if isinstance(title, str) and title.strip():
+            message["title"] = title.strip()
+    if isinstance(limitations, str) and limitations.strip():
+        message["limitations"] = limitations.strip()
     conversation["messages"].append(message)
+    if len(conversation["messages"]) > MAX_MESSAGES_PER_CONVERSATION:
+        del conversation["messages"][:-MAX_MESSAGES_PER_CONVERSATION]
     conversation["updated_at"] = message["created_at"]
     if role == "user" and conversation["title"] == "New chat":
         title = " ".join(content.split())

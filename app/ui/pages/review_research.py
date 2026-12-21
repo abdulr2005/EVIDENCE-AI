@@ -6,7 +6,7 @@ import streamlit as st
 
 from app.styles.theme import render_breadcrumb, render_divider, render_page_header, render_topbar
 from app.ui.components import render_pdf_preview, render_pdf_uploader
-from app.services.pdf import extract_uploaded_pdf
+from app.services.pdf import extract_uploaded_pdf, summarize_pdf_extraction
 from app.services.claim_extraction import extract_document_claims
 from ingestion.claim_extractor import (
     VALIDATION_ACCEPTED,
@@ -56,6 +56,27 @@ def _result_counts(result: dict) -> dict:
     }
 
 
+CATEGORY_TABS = (
+    ("main_finding", "Main Findings"),
+    ("supporting_finding", "Supporting Findings"),
+    ("background", "Background"),
+    ("hypothesis", "Hypotheses"),
+    ("methods", "Methods & Study Design"),
+    ("interpretation", "Interpretations"),
+    ("limitation", "Limitations"),
+)
+
+CATEGORY_DESCRIPTIONS = {
+    "main_finding": "The paper's primary results or central conclusions.",
+    "supporting_finding": "Results that directly support a main finding.",
+    "background": "Definitions, problem setup, notation, and cited prior work.",
+    "hypothesis": "Explicit testable hypotheses, research questions, or predictions.",
+    "methods": "How this study was conducted: design, procedure, data, participants, instruments.",
+    "interpretation": "Interpretations explicitly stated by the authors.",
+    "limitation": "Limitations explicitly stated by the authors.",
+}
+
+
 def _render_candidate_expander(candidate: dict, prefix: str, status: str):
     with st.expander(
         f"Page {candidate.get('page_number', candidate.get('source_page', 'unknown'))} · "
@@ -74,6 +95,17 @@ def _render_candidate_expander(candidate: dict, prefix: str, status: str):
             "**Source Match:**",
             str(candidate.get("source_match_status") or "not_checked").title(),
         )
+        if candidate.get("source_match_method"):
+            score = candidate.get("source_match_score")
+            score_text = (
+                f" · {float(score):.0%} character match"
+                if isinstance(score, (int, float)) and not isinstance(score, bool)
+                else ""
+            )
+            st.write(
+                "**Source match method:**",
+                f"{candidate['source_match_method']}{score_text}",
+            )
         st.write("**Reason:**", candidate.get("reason", ""))
         if candidate.get("duplicate_of"):
             st.write("**Duplicate of:**", candidate["duplicate_of"])
@@ -82,95 +114,149 @@ def _render_candidate_expander(candidate: dict, prefix: str, status: str):
             st.caption(candidate["source_excerpt"])
 
 
+def _render_claim_expander(claim: dict):
+    with st.expander(f"{claim['claim_text']} · Page {claim['source_page']}"):
+        st.write("**Claim ID:**", claim["claim_id"])
+        st.write("**Claim text:**", claim["claim_text"])
+        st.write("**Claim role:**", claim["claim_role"].replace("_", " "))
+        st.write("**Attribution:**", claim["attribution"].replace("_", " "))
+        st.write("**Source page:**", claim["source_page"])
+        st.write(
+            "**Validation status:**",
+            claim.get("validation_status", VALIDATION_ACCEPTED),
+        )
+        source_status = claim.get("source_match_status")
+        if source_status is None:
+            source_status = "verified" if claim.get("validation_status") == "verified" else "not checked"
+        st.write("**Source Match:**", "Verified" if source_status == "verified" else source_status.title())
+        if claim.get("source_match_method"):
+            score = claim.get("source_match_score")
+            score_text = (
+                f" · {float(score):.0%} character match"
+                if isinstance(score, (int, float)) and not isinstance(score, bool)
+                else ""
+            )
+            st.write(
+                "**Source match method:**",
+                f"{claim['source_match_method']}{score_text}",
+            )
+        if claim.get("category_note"):
+            st.write("**Category note:**", claim["category_note"])
+        st.markdown("**Original excerpt**")
+        st.caption(claim["source_excerpt"])
+
+
+def _render_category_tab(result: dict, role: str, label: str):
+    claims = [claim for claim in result["claims"] if claim.get("claim_role") == role]
+    st.markdown(
+        f'<div class="review-category-note">{CATEGORY_DESCRIPTIONS.get(role, "")}</div>',
+        unsafe_allow_html=True,
+    )
+    if not claims:
+        st.markdown(
+            '<div class="review-empty">No accepted claims in this category for this document.</div>',
+            unsafe_allow_html=True,
+        )
+        return
+    for claim in claims:
+        _render_claim_expander(claim)
+
+
 def _render_claim_results(result: dict):
     result = reconcile_claim_result(result)
     counts = _result_counts(result)
-    st.markdown(
-        f'<h3 class="review-result-heading review-accepted">Accepted Claims ({counts["accepted_claims"]})</h3>',
-        unsafe_allow_html=True,
-    )
-    st.caption(
-        f"Total Candidates: {counts['total_candidates']} · "
-        f"Accepted Claims: {counts['accepted_claims']} · "
-        f"Needs Review: {counts['needs_review_candidates']} · "
-        f"Rejected Candidates: {counts['rejected_candidates_count']} · "
-        f"Source-matched Claims: {counts['source_matched_claims']} · "
-        f"Failed pages: {len(result['failed_pages'])} · "
-        f"Source-match errors: {counts['source_match_errors']}"
-    )
-    st.caption(
-        "Accepted means the claim passed structural/OCR validation and its source "
-        "excerpt matched the extracted page. It does not mean the claim was "
-        "scientifically verified."
-    )
-    json_name = result["document_name"].rsplit(".", 1)[0] + "_claims.json"
-    csv_name = result["document_name"].rsplit(".", 1)[0] + "_claims.csv"
-    col_json, col_csv = st.columns(2)
-    with col_json:
-        st.download_button("Download JSON", claims_to_json(result), json_name, "application/json", key="claims_json")
-    with col_csv:
-        st.download_button("Download CSV", claims_to_csv(result), csv_name, "text/csv", key="claims_csv")
-
-    role_labels = (
-        ("main_finding", "Main Findings"),
-        ("supporting_finding", "Supporting Findings"),
-        ("background", "Background"),
-        ("interpretation", "Interpretations"),
-        ("limitation", "Limitations"),
-    )
-    for role, label in role_labels:
-        claims = [claim for claim in result["claims"] if claim["claim_role"] == role]
-        if not claims:
-            continue
-        st.markdown(f"#### {label} · {len(claims)}")
-        for claim in claims:
-            with st.expander(f"{claim['claim_text']} · Page {claim['source_page']}"):
-                st.write("**Claim ID:**", claim["claim_id"])
-                st.write("**Claim text:**", claim["claim_text"])
-                st.write("**Claim role:**", claim["claim_role"].replace("_", " "))
-                st.write("**Attribution:**", claim["attribution"].replace("_", " "))
-                st.write("**Source page:**", claim["source_page"])
-                st.write(
-                    "**Validation status:**",
-                    claim.get("validation_status", VALIDATION_ACCEPTED),
-                )
-                source_status = claim.get("source_match_status")
-                if source_status is None:
-                    source_status = "verified" if claim.get("validation_status") == "verified" else "not checked"
-                st.write("**Source Match:**", "Verified" if source_status == "verified" else source_status.title())
-                st.markdown("**Original excerpt**")
-                st.caption(claim["source_excerpt"])
-
     needs_review = result.get("needs_review_candidates", [])
-    if needs_review:
-        st.markdown(
-            f'<h3 class="review-result-heading review-needs-review">Needs Review ({len(needs_review)})</h3>',
-            unsafe_allow_html=True,
-        )
-        st.caption(
-            "These source-matched candidates contain possible OCR/mathematical "
-            "anomalies. They are not accepted claims and require manual review."
-        )
-        for candidate in needs_review:
-            _render_candidate_expander(candidate, "needs_review", VALIDATION_NEEDS_REVIEW)
-
     rejected = result.get("rejected_candidates", result.get("validation_errors", []))
-    if rejected:
+
+    def role_count(role: str) -> int:
+        return sum(1 for claim in result["claims"] if claim.get("claim_role") == role)
+
+    tab_labels = [f"Overview ({counts['total_candidates']})"]
+    tab_labels += [f"{label} ({role_count(role)})" for role, label in CATEGORY_TABS]
+    tab_labels.append(f"Needs Review ({len(needs_review)})")
+    tab_labels.append(f"Rejected Candidates ({len(rejected)})")
+    tabs = st.tabs(tab_labels)
+
+    with tabs[0]:
         st.markdown(
-            f'<h3 class="review-result-heading review-rejected">Rejected candidates ({len(rejected)})</h3>',
+            f'<h3 class="review-result-heading review-accepted">Accepted Claims ({counts["accepted_claims"]})</h3>',
             unsafe_allow_html=True,
         )
         st.caption(
-            f"Source-match errors: {counts['source_match_errors']}. Rejected candidates are not included in accepted claims."
+            f"Total Candidates: {counts['total_candidates']} · "
+            f"Accepted Claims: {counts['accepted_claims']} · "
+            f"Needs Review: {counts['needs_review_candidates']} · "
+            f"Rejected Candidates: {counts['rejected_candidates_count']} · "
+            f"Source-matched Claims: {counts['source_matched_claims']} · "
+            f"Failed pages: {len(result['failed_pages'])} · "
+            f"Source-match errors: {counts['source_match_errors']}"
         )
-        for candidate in rejected:
-            _render_candidate_expander(candidate, "rejected", VALIDATION_REJECTED)
-    if result["failed_pages"]:
-        st.error("Some pages could not be processed. Successful page results are retained.")
-        for failure in result["failed_pages"]:
-            st.caption(f"Page {failure['page_number']}: {failure['reason']}")
-        if st.button("Retry failed pages", key="retry_failed_claim_pages"):
-            _run_extraction({failure["page_number"] for failure in result["failed_pages"]})
+        st.caption(
+            "Accepted means the claim passed structural/OCR validation and its source "
+            "excerpt matched the extracted page. It does not mean the claim was "
+            "scientifically verified."
+        )
+        st.caption(
+            "Rejected means the candidate clearly failed structural rules (fragment, "
+            "unusably short text, invalid structure, placeholder, corrupted notation, "
+            "or duplicate/prior-work policy). Needs Review means source matching was "
+            "ambiguous or unsuccessful, or extraction artifacts prevent reliable "
+            "page-level verification; an unmatched excerpt never means the claim is false."
+        )
+        category_counts = " · ".join(
+            f"{label}: {role_count(role)}" for role, label in CATEGORY_TABS
+        )
+        st.caption("Categories — " + category_counts)
+        json_name = result["document_name"].rsplit(".", 1)[0] + "_claims.json"
+        csv_name = result["document_name"].rsplit(".", 1)[0] + "_claims.csv"
+        col_json, col_csv = st.columns(2)
+        with col_json:
+            st.download_button("Download JSON", claims_to_json(result), json_name, "application/json", key="claims_json")
+        with col_csv:
+            st.download_button("Download CSV", claims_to_csv(result), csv_name, "text/csv", key="claims_csv")
+        if result["failed_pages"]:
+            st.error("Some pages could not be processed. Successful page results are retained.")
+            for failure in result["failed_pages"]:
+                st.caption(f"Page {failure['page_number']}: {failure['reason']}")
+            if st.button("Retry failed pages", key="retry_failed_claim_pages"):
+                _run_extraction({failure["page_number"] for failure in result["failed_pages"]})
+
+    for tab_index, (role, label) in enumerate(CATEGORY_TABS, start=1):
+        with tabs[tab_index]:
+            _render_category_tab(result, role, label)
+
+    with tabs[len(CATEGORY_TABS) + 1]:
+        if needs_review:
+            st.caption(
+                "These candidates passed structural checks, but the extracted source "
+                "excerpt could not be reliably matched to the original page text (PDF "
+                "extraction, line breaks, page boundaries, or normalization artifacts "
+                "may be responsible). They are not accepted claims and are not rejected "
+                "as false; human review is required."
+            )
+            for candidate in needs_review:
+                _render_candidate_expander(candidate, "needs_review", VALIDATION_NEEDS_REVIEW)
+        else:
+            st.markdown(
+                '<div class="review-empty">No candidates require manual review for this document.</div>',
+                unsafe_allow_html=True,
+            )
+
+    with tabs[len(CATEGORY_TABS) + 2]:
+        st.markdown(f"#### Rejected candidates ({len(rejected)})")
+        if rejected:
+            st.caption(
+                f"Source-match errors: {counts['source_match_errors']}. Rejected candidates "
+                "are not included in accepted claims. Structural rejections are not "
+                "scientific truth judgments."
+            )
+            for candidate in rejected:
+                _render_candidate_expander(candidate, "rejected", VALIDATION_REJECTED)
+        else:
+            st.markdown(
+                '<div class="review-empty">No candidates were structurally rejected for this document.</div>',
+                unsafe_allow_html=True,
+            )
 
 
 def _run_extraction(retry_pages=None):
@@ -238,10 +324,12 @@ def render_review_research():
     )
     st.info(
         "Claim extraction sends extracted PDF page text to the configured OpenRouter model. "
-        "Each candidate ends with one validation status: Accepted (source excerpt matched the "
-        "page and structural/math checks passed), Rejected (failed validation), or Needs Review "
-        "(ambiguous OCR/math anomaly requiring manual review and not accepted). These checks "
-        "verify traceability, not scientific correctness."
+        "Each candidate ends with one validation status: Accepted (the source excerpt matched "
+        "the extracted page and structural checks passed; this verifies traceability, not "
+        "scientific truth), Rejected (clearly failed structural rules such as fragments or "
+        "corrupted notation), or Needs Review (source matching was ambiguous or unsuccessful, "
+        "or extraction/normalization artifacts prevent reliable verification; not accepted and "
+        "not rejected as false)."
     )
 
     uploader_generation = st.session_state.setdefault("review_uploader_generation", 0)
@@ -255,6 +343,21 @@ def render_review_research():
             st.markdown("**Document loaded**")
             st.write(data.get("file_name", "document"))
             st.write(f"{data.get('page_count', 0)} pages")
+            extraction_summary = summarize_pdf_extraction(data)
+            if extraction_summary["ocr_pages"]:
+                ocred = ", ".join(
+                    str(page) for page in extraction_summary["ocr_pages"]
+                )
+                st.caption(f"OCR used on page(s): {ocred}")
+            if extraction_summary["table_count"] or extraction_summary["equation_count"]:
+                st.caption(
+                    f"Detected {extraction_summary['table_count']} table(s) and "
+                    f"{extraction_summary['equation_count']} equation(s)"
+                )
+            if extraction_summary["warnings"]:
+                st.caption(
+                    f"PDF processing notes: {len(extraction_summary['warnings'])}"
+                )
         else:
             st.caption("No file processed yet.")
 

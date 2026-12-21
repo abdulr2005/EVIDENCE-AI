@@ -55,14 +55,26 @@ def mocked_extract(document, *, progress_callback=None, page_numbers=None, exist
         "total_pages": 2,
         "processed_pages": [1],
         "failed_pages": [{"page_number": 2, "reason": "mock timeout"}],
-        "rejected_candidates": [{
-            "page_number": 2,
-            "claim_index": 1,
-            "claim_text": "A malformed model candidate.",
-            "source_excerpt": "Excerpt not present in page text.",
-            "source_match_status": "failed",
-            "reason": "Source excerpt could not be matched to the original extracted page.",
-        }],
+        # Legacy/typical extraction outcome: an excerpt that could not be matched
+        # to the page text (now Needs Review), plus a structural rejection.
+        "rejected_candidates": [
+            {
+                "page_number": 2,
+                "claim_index": 1,
+                "claim_text": "A malformed model candidate.",
+                "source_excerpt": "Excerpt not present in page text.",
+                "source_match_status": "failed",
+                "reason": "Source excerpt could not be matched to the original extracted page.",
+            },
+            {
+                "page_number": 2,
+                "claim_index": 2,
+                "claim_text": "An incomplete candidate fragment ending with",
+                "source_excerpt": "A second page with useful content.",
+                "source_match_status": "matched",
+                "reason": "Claim ends with an incomplete phrase.",
+            },
+        ],
         "validation_errors": [],
         "total_claims": 1,
         "source_matched_claims": 1,
@@ -110,12 +122,16 @@ def test_consent_extracts_displays_claims_downloads_and_prevents_duplicate_rerun
     assert app.session_state["mock_call_count"] == 1
     assert any("P001_C001" in item.value for item in app.markdown)
     assert any("Source Match:" in item.value for item in app.markdown)
-    assert any("Total Candidates: 2" in item.value for item in app.caption)
+    assert any("Total Candidates: 3" in item.value for item in app.caption)
     assert any("Accepted Claims: 1" in item.value for item in app.caption)
+    assert any("Needs Review: 1" in item.value for item in app.caption)
     assert any("Source-matched Claims: 1" in item.value for item in app.caption)
     assert any("Rejected Candidates: 1" in item.value for item in app.caption)
     assert any("Source-match errors: 1" in item.value for item in app.caption)
     assert any("Rejected candidates" in item.value for item in app.markdown)
+    assert any("Needs Review" in item.label for item in app.tabs)
+    assert any("Methods & Study Design" in item.label for item in app.tabs)
+    assert any("Hypotheses" in item.label for item in app.tabs)
     assert any("Failed pages: 1" in item.value for item in app.caption)
     assert any("Some pages could not be processed" in item.value for item in app.error)
     assert any(button.key == "claims_json" for button in app.get("download_button"))
@@ -125,12 +141,15 @@ def test_consent_extracts_displays_claims_downloads_and_prevents_duplicate_rerun
     csv_button = next(button for button in app.get("download_button") if button.key == "claims_csv")
     exported = json.loads(app.session_state["mock_json_download"])
     assert exported["claims"][0]["claim_id"] == "P001_C001"
-    assert exported["total_candidates"] == 2
+    assert exported["total_candidates"] == 3
     assert exported["accepted_claims"] == 1
     assert exported["source_matched_claims"] == 1
     assert "does not mean the claim is scientifically verified" in exported["source_matched_claims_definition"]
     assert exported["rejected_candidates_count"] == 1
     assert exported["rejected_candidate_count"] == 1
+    assert exported["needs_review_candidates_count"] == 1
+    assert exported["needs_review_candidates"][0]["source_match_status"] == "failed"
+    assert exported["rejected_candidates"][0]["reason"] == "Claim ends with an incomplete phrase."
     assert "claim_id,claim_text" in app.session_state["mock_csv_download"]
     assert json_button.proto.label == "Download JSON"
     assert csv_button.proto.label == "Download CSV"

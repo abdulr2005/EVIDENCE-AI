@@ -9,7 +9,9 @@ import streamlit as st
 
 from app.services.agent import get_agent_config
 from app.services.retrieval import get_index_and_chunks
+from app.services.session_safety import clear_session_data
 from app.styles.theme import render_notice, render_page_header, render_stat_item
+from ml.calibration import get_calibration_status
 from retrieval.embeddings import EMBEDDING_DIMENSION, MODEL_NAME
 
 
@@ -35,6 +37,13 @@ def render_settings() -> None:
     config = get_agent_config()
     api_configured = bool(config.get("api_key_configured"))
 
+    active_version = config.get("index_version")
+    if active_version:
+        index_activation = f"Pointer-managed version {active_version}"
+    elif config.get("index_source") == "pointer":
+        index_activation = "Pointer-managed index"
+    else:
+        index_activation = "Configured FAISS_INDEX_PATH (no active version pointer)"
     with st.container(border=True):
         st.subheader("Runtime configuration")
         _metadata_rows(
@@ -42,6 +51,7 @@ def render_settings() -> None:
                 ("Embedding model", MODEL_NAME),
                 ("Generation model", config.get("llm_model", "Not configured")),
                 ("FAISS index path", config.get("index_path", "Not configured")),
+                ("Index activation", index_activation),
                 ("Retrieval top-k", str(config.get("retrieval_top_k", "Not configured"))),
                 ("OpenRouter API key", "Configured" if api_configured else "Not configured"),
             ]
@@ -72,6 +82,37 @@ def render_settings() -> None:
     verifier_ready = (verifier_path / "config.json").is_file() and (
         verifier_path / "model.safetensors"
     ).is_file()
+    planning_enabled = bool(config.get("query_planning_enabled", True))
+    try:
+        calibration = get_calibration_status()
+    except Exception:
+        calibration = {
+            "enabled": False,
+            "available": False,
+            "reason": "status_error",
+            "temperature": None,
+        }
+    if calibration.get("available"):
+        calibration_temperature = calibration.get("temperature")
+        if isinstance(calibration_temperature, (int, float)) and not isinstance(
+            calibration_temperature, bool
+        ):
+            calibration_text = (
+                "Active · temperature scaling "
+                f"(T={float(calibration_temperature):.2f})"
+            )
+        else:
+            calibration_text = "Active · temperature scaling"
+    elif calibration.get("enabled"):
+        calibration_text = (
+            "Requested but unavailable "
+            f"({calibration.get('reason', 'unknown')})"
+        )
+    else:
+        calibration_text = "Disabled (default) · uncalibrated softmax"
+    external = config.get("external_search") or {}
+    external_enabled = bool(external.get("enabled"))
+    provider_labels = external.get("provider_labels") or []
     with st.container(border=True):
         st.subheader("Models and workflows")
         _metadata_rows(
@@ -84,7 +125,13 @@ def render_settings() -> None:
                     if verifier_ready
                     else "Local SciFact DeBERTa checkpoint unavailable",
                 ),
-                ("Query rewriting", "Not implemented"),
+                ("Confidence calibration", calibration_text),
+                (
+                    "Query planning",
+                    "Enabled · local deterministic planner"
+                    if planning_enabled
+                    else "Disabled",
+                ),
             ]
         )
 
@@ -93,10 +140,35 @@ def render_settings() -> None:
         _metadata_rows(
             [
                 ("OpenRouter", "Key configured" if api_configured else "Not configured"),
-                ("External research search", "No provider configured"),
+                (
+                    "External research search",
+                    "Enabled · " + ", ".join(provider_labels)
+                    if external_enabled
+                    else "Disabled (default)",
+                ),
+                (
+                    "External providers",
+                    ", ".join(provider_labels) if provider_labels else "None",
+                ),
+                (
+                    "Max external results per query",
+                    str(external.get("max_results", "Not configured")),
+                ),
                 ("External service availability", "Checked when a request is made"),
             ]
         )
+        if external_enabled:
+            render_notice(
+                "External search is opt-in per question. Providers return bibliographic "
+                "metadata and abstracts only; no publisher PDFs are downloaded.",
+                "info",
+            )
+        else:
+            render_notice(
+                "External scholarly search is disabled. Set EXTERNAL_SEARCH_ENABLED=true "
+                "to opt in to OpenAlex, Crossref, and Europe PMC metadata search.",
+                "info",
+            )
         if not api_configured:
             render_notice("Add an OpenRouter key to enable embeddings and answer generation.", "warning")
 
@@ -110,9 +182,14 @@ def render_settings() -> None:
                 st.rerun()
         with action_cols[1]:
             if st.button("Clear session state", key="clear_session", use_container_width=True):
-                for key in list(st.session_state.keys()):
-                    del st.session_state[key]
+                clear_session_data(st.session_state)
                 st.rerun()
+        st.caption(
+            "Conversation history, uploaded PDF context, and search results are held "
+            "only in this browser session. Clearing session state removes them from "
+            "this session; the shared corpus index and local model remain read-only "
+            "process-level resources."
+        )
 
 
 if __name__ == "__main__":

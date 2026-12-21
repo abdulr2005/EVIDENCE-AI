@@ -30,3 +30,13 @@ ruff
 faiss-cpu
 pymupdf
 openai
+
+# Model runtime (install a platform-compatible build; intentionally not pinned here)
+#   torch
+#   transformers
+
+# Optional PDF extras (EVIDENCE-AI 2.0; safe to omit)
+# OCR requires the Tesseract system binary plus:
+#   pytesseract
+# Optional layout-aware parsing (disabled by default via PDF_DOCLING_ENABLED):
+#   docling

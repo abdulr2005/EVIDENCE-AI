@@ -93,7 +93,7 @@ def test_batch_prediction_uses_evidence_as_premise_and_maps_noinfo(monkeypatch):
     args, kwargs = tokenizer.calls[0]
     assert args == (["Evidence one", "Evidence two"], ["The claim", "The claim"])
     assert kwargs["max_length"] == 256
-    assert kwargs["truncation"] is True
+    assert kwargs["truncation"] == "only_first"
     assert kwargs["padding"] is True
     assert [result["label"] for result in results] == ["SUPPORT", "NEI"]
     assert set(results[1]["probabilities"]) == {"SUPPORT", "CONTRADICT", "NEI"}

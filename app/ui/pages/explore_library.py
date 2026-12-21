@@ -73,8 +73,29 @@ def _filtered_results(results: list, year_filter: str, source_filter: str, sort_
     return filtered
 
 
+def _open_paper_details(result: dict, *, anchor_chunk: str | None = None) -> None:
+    """Open the full Paper Details page, preserving the explorer context."""
+    paper = build_paper_record(result.get("doc_id"), evidence=result)
+    if not paper:
+        st.error("Paper metadata is not available.")
+        return
+    st.session_state.selected_paper = paper
+    st.session_state.paper_return_target = {
+        "page": "explore_library",
+        "chunk_id": anchor_chunk or result.get("chunk_id"),
+        "query": str(st.session_state.get("explore_query_text") or ""),
+    }
+    st.session_state.explore_restore_scroll = bool(anchor_chunk or result.get("chunk_id"))
+    st.session_state.current_page = "paper_details"
+    st.rerun()
+
+
 def _render_result(result: dict, index: int, selected: bool):
-    """Render one selectable result row."""
+    """Render one selectable result row.
+
+    The entire card selects the paper; the separate "View Paper Details"
+    action opens the full detail page and never conflicts with selection.
+    """
     title = result.get("title", "Untitled")
     year = result.get("publication_year") or "Not available"
     doi = result.get("doi") or "Not available"
@@ -86,7 +107,12 @@ def _render_result(result: dict, index: int, selected: bool):
 
     suffix = "sel" if selected else "unsel"
     with st.container(key=f"result_{index}_{suffix}"):
-        if st.button(title, key=f"select_result_{index}", use_container_width=True):
+        # Invisible full-card overlay: the whole card is one click target.
+        if st.button(
+            f"Select {title}",
+            key=f"resultselect_{index}",
+            use_container_width=True,
+        ):
             st.session_state.explore_selected_chunk = result.get("chunk_id")
             st.rerun()
 
@@ -99,10 +125,53 @@ def _render_result(result: dict, index: int, selected: bool):
         if doi != "Not available":
             meta_parts.append(f"DOI {html.escape(str(doi))}")
         st.markdown(
+            f'<div class="result-title">{html.escape(str(title))}</div>'
             f'<div class="result-meta">{" · ".join(meta_parts)}</div>'
             f'<div class="result-text">{html.escape(excerpt)}</div>',
             unsafe_allow_html=True,
         )
+        detail_cols = st.columns([3.4, 1.3])
+        with detail_cols[1]:
+            if st.button(
+                "View Paper Details",
+                key=f"resultdetails_{index}",
+                use_container_width=True,
+            ):
+                _open_paper_details(result)
+
+        if selected:
+            st.caption(f"Selected for the evidence panel · {str(title)[:60]}")
+
+
+def _restore_explorer_scroll(selected_chunk: str | None) -> None:
+    """Best-effort scroll restore to the previously selected result card.
+
+    The explorer keeps query, results, and selection in session state, so this
+    only scrolls the viewport; it never re-runs the search or loses context.
+    """
+    if not selected_chunk:
+        return
+    if not st.session_state.pop("explore_restore_scroll", False):
+        return
+    filtered = st.session_state.get("explore_filtered_chunks")
+    if not isinstance(filtered, list):
+        return
+    try:
+        position = filtered.index(str(selected_chunk)) + 1
+    except ValueError:
+        return
+    try:
+        import streamlit.components.v1 as components
+
+        components.html(
+            "<script>try{const d=window.parent.document;"
+            f"const el=d.querySelector('.st-key-result_{position}_sel')||"
+            f"d.querySelector('.st-key-result_{position}_unsel');"
+            "if(el){el.scrollIntoView({block:'center'});}}catch(e){}</script>",
+            height=0,
+        )
+    except Exception:
+        return
 
 
 def render_explore_library():
@@ -220,6 +289,9 @@ def render_explore_library():
     )
 
     list_col, inspector_col = st.columns([2.55, 1])
+    st.session_state.explore_filtered_chunks = [
+        item.get("chunk_id") for item in filtered if item.get("chunk_id")
+    ]
     with list_col:
         for index, result in enumerate(filtered, 1):
             _render_result(result, index, selected=result.get("chunk_id") == selected_chunk)
@@ -227,18 +299,12 @@ def render_explore_library():
     with inspector_col:
         if selected_result:
             render_evidence_panel(selected_result)
-            if st.button("View paper details", key="open_paper_details", use_container_width=True):
-                paper = build_paper_record(
-                    selected_result.get("doc_id"), evidence=selected_result
-                )
-                if paper:
-                    st.session_state.selected_paper = paper
-                    st.session_state.current_page = "paper_details"
-                    st.rerun()
-                else:
-                    st.error("Paper metadata is not available.")
+            if st.button("View Paper Details", key="open_paper_details", use_container_width=True):
+                _open_paper_details(selected_result)
         else:
             render_evidence_placeholder()
+
+    _restore_explorer_scroll(selected_chunk)
 
     with st.expander("Search notes", expanded=False):
         st.markdown(

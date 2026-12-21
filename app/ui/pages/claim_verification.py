@@ -16,7 +16,8 @@ from app.styles.theme import (
     render_section_header,
     render_topbar,
 )
-from retrieval.retriever import summarize_retrieval_sources
+from ml.calibration import get_calibration_status
+from retrieval.retriever import summarize_passage_group, summarize_retrieval_sources
 
 
 GROUPS = (
@@ -26,11 +27,28 @@ GROUPS = (
 )
 
 
+def _group_summary(results: list[dict], label: str) -> dict:
+    return summarize_passage_group(list(results or []), label=label)
+
+
 def _render_prediction_group(title: str, label: str, results: list[dict]):
     st.subheader(f"{title} ({len(results)})")
     if not results:
         st.caption("No passages received this label.")
         return
+    summary = _group_summary(
+        results,
+        {
+            "SUPPORT": "supporting",
+            "CONTRADICT": "contradicting",
+            "NEI": "insufficient-evidence",
+        }.get(label, "evidence"),
+    )
+    if summary["message"]:
+        st.caption(
+            summary["message"]
+            + " — passages are retrieval units, not independent scientific studies."
+        )
     status_class = {
         "SUPPORT": "verification-support",
         "CONTRADICT": "verification-contradict",
@@ -39,15 +57,52 @@ def _render_prediction_group(title: str, label: str, results: list[dict]):
     for index, result in enumerate(results, 1):
         needs_review = result.get("verification_status") == "needs_review"
         if needs_review:
-            status_text = (
-                f"{label} · needs review · not sent to DeBERTa "
-                "(relevance could not be confirmed)"
-            )
+            label_source = result.get("label_source")
+            if label_source == "comparative_gate":
+                status_text = (
+                    f"{label} · needs review · comparator missing "
+                    f"({result.get('gate_reason') or 'cannot support comparison'})"
+                )
+            elif label_source == "deberta_threshold_gate":
+                status_text = (
+                    f"{label} · needs review · uncertain model output "
+                    f"({result.get('gate_reason') or 'routed to NEI'})"
+                )
+            else:
+                status_text = (
+                    f"{label} · needs review · not sent to DeBERTa "
+                    "(relevance could not be confirmed)"
+                )
         else:
-            status_text = (
-                f"{label} · Passage confidence {float(result.get('confidence', 0.0)):.1%}"
-                " (uncalibrated softmax; not relevance or certainty)"
-            )
+            raw_confidence = float(result.get("confidence", 0.0))
+            calibrated_confidence = result.get("calibrated_confidence")
+            if isinstance(calibrated_confidence, (int, float)) and not isinstance(
+                calibrated_confidence, bool
+            ):
+                calibration_meta = result.get("calibration")
+                temperature = (
+                    calibration_meta.get("temperature")
+                    if isinstance(calibration_meta, dict)
+                    else None
+                )
+                status_text = (
+                    f"{label} · Raw softmax {raw_confidence:.1%} · "
+                    f"Calibrated confidence {float(calibrated_confidence):.1%}"
+                )
+                if isinstance(temperature, (int, float)) and not isinstance(
+                    temperature, bool
+                ):
+                    status_text += (
+                        f" (temperature scaling T={float(temperature):.2f}; "
+                        "not relevance or certainty)"
+                    )
+                else:
+                    status_text += " (calibrated; not relevance or certainty)"
+            else:
+                status_text = (
+                    f"{label} · Passage confidence {raw_confidence:.1%}"
+                    " (uncalibrated softmax; not relevance or certainty)"
+                )
         st.markdown(
             f'<span class="verification-status {status_class}">{label}</span>'
             f'<span class="verification-confidence">{html.escape(status_text)}</span>',
@@ -97,6 +152,22 @@ def _render_excluded_passages(excluded: list[dict]):
                 st.caption(item["relevance_reason"])
 
 
+def _render_loading_indicator(placeholder, message: str):
+    """Render a clearly visible, continuously rotating circular spinner."""
+    placeholder.markdown(
+        '<div class="cv-loading-box" role="status" aria-live="polite" aria-busy="true">'
+        '<span class="cv-loading-spinner" aria-hidden="true"></span>'
+        f'<span>{html.escape(message)}</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def _start_claim_verification():
+    """Lock the submit button synchronously on click to prevent duplicate runs."""
+    st.session_state["claim_verification_in_flight"] = True
+
+
 def render_claim_verification():
     """Render retrieval, relevance gating, local model inference, and evidence groups."""
     render_topbar("Claim Verification", "Local DeBERTa · passage-level predictions")
@@ -110,11 +181,34 @@ def render_claim_verification():
         "relevance to the claim. Clearly unrelated passages are excluded; ambiguous "
         "passages are marked insufficient evidence / needs review and are not sent to "
         "the classifier. Labels apply to each relevant passage, not to the scientific "
-        "literature as a whole. Displayed passage confidence is the model's softmax "
-        "score; it is not calibrated and does not establish scientific truth or "
-        "relevance certainty.",
+        "literature as a whole. Displayed passage confidence is a passage-level model "
+        "score: uncalibrated softmax by default, with optional calibrated confidence "
+        "shown only when explicitly enabled with a validated artifact. No score "
+        "establishes scientific truth or relevance certainty.",
         "info",
     )
+    calibration_status = get_calibration_status()
+    if calibration_status.get("enabled"):
+        if calibration_status.get("available"):
+            temperature = calibration_status.get("temperature")
+            temperature_text = (
+                f", T={float(temperature):.2f}"
+                if isinstance(temperature, (int, float))
+                and not isinstance(temperature, bool)
+                else ""
+            )
+            st.caption(
+                "Calibration active: temperature scaling"
+                f"{temperature_text}. Raw softmax scores are retained alongside "
+                "calibrated confidence; calibration does not establish scientific "
+                "truth or relevance certainty."
+            )
+        else:
+            st.caption(
+                "Calibration was requested but is unavailable ("
+                f"{calibration_status.get('reason', 'unknown')}). "
+                "Showing uncalibrated softmax scores only."
+            )
 
     render_section_header("Claim")
     with st.container(key="claim_input_panel"):
@@ -126,26 +220,41 @@ def render_claim_verification():
             label_visibility="collapsed",
         )
         count_col, button_col = st.columns([1, 1.4])
+        is_running = bool(st.session_state.get("claim_verification_in_flight", False))
         with count_col:
-            top_k = st.selectbox("Passages", [5, 10, 15, 20], index=1, key="claim_top_k")
+            top_k = st.selectbox(
+                "Passages",
+                [5, 10, 15, 20],
+                index=1,
+                key="claim_top_k",
+                disabled=is_running,
+            )
         with button_col:
             st.markdown('<div style="height:1.55rem;"></div>', unsafe_allow_html=True)
             verify_clicked = st.button(
-                "Retrieve and classify evidence",
+                "Verifying evidence..." if is_running else "Retrieve and classify evidence",
                 key="claim_search_btn",
                 type="primary",
                 use_container_width=True,
+                disabled=is_running,
+                on_click=_start_claim_verification,
             )
+        loading_placeholder = st.empty()
 
-    if verify_clicked:
+    if verify_clicked or is_running:
         st.session_state.pop("claim_results", None)
         st.session_state.pop("claim_error", None)
         if not claim.strip():
+            st.session_state["claim_verification_in_flight"] = False
+            loading_placeholder.empty()
             st.warning("Enter a claim first.")
         else:
             try:
-                with st.spinner("Retrieving passages from the local corpus..."):
-                    retrieved = search_research_library(claim.strip(), top_k=top_k)
+                _render_loading_indicator(
+                    loading_placeholder,
+                    "Retrieving passages from the local corpus...",
+                )
+                retrieved = search_research_library(claim.strip(), top_k=top_k)
                 st.session_state.claim_text = claim.strip()
                 if not retrieved:
                     st.session_state.claim_results = {
@@ -165,15 +274,21 @@ def render_claim_verification():
                         ),
                     }
                 else:
-                    with st.spinner(
+                    _render_loading_indicator(
+                        loading_placeholder,
                         "Checking passage relevance and classifying relevant passages "
-                        "with the local DeBERTa verifier..."
-                    ):
-                        st.session_state.claim_results = classify_evidence(
-                            claim.strip(), retrieved
-                        )
+                        "with the local DeBERTa verifier...",
+                    )
+                    st.session_state.claim_results = classify_evidence(
+                        claim.strip(), retrieved
+                    )
             except Exception as exc:
                 st.session_state.claim_error = str(exc)
+            finally:
+                loading_placeholder.empty()
+                st.session_state["claim_verification_in_flight"] = False
+                if is_running:
+                    st.rerun()
 
     if st.session_state.get("claim_error"):
         st.error(f"Claim verification could not complete: {st.session_state.claim_error}")
@@ -245,6 +360,24 @@ def render_claim_verification():
         f"Excluded {len(excluded)} unrelated passage(s). "
         "These are passage-level predictions, not a global claim verdict."
     )
+    support_papers = summarize_passage_group(results["supporting"], label="supporting")
+    contradict_papers = summarize_passage_group(
+        results["contradicting"], label="contradicting"
+    )
+    nei_papers = summarize_passage_group(
+        results["insufficient"], label="insufficient-evidence"
+    )
+    group_sentences = [
+        summary["message"]
+        for summary in (support_papers, contradict_papers, nei_papers)
+        if summary["message"]
+    ]
+    if group_sentences:
+        st.caption(
+            "Grouped by source document: " + "; ".join(group_sentences) + ". "
+            "Multiple passages from one paper are not independent studies; only "
+            "unique-paper counts describe distinct source documents."
+        )
     source_summary = summarize_retrieval_sources(results["items"])
     if source_summary["passage_count"]:
         st.caption(source_summary["message"])

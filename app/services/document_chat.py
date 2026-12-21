@@ -13,7 +13,7 @@ must obtain explicit consent before any of these calls are made.
 from __future__ import annotations
 
 import os
-import re
+import time
 from typing import Callable, Iterable, Optional
 
 from openai import OpenAI
@@ -23,6 +23,7 @@ from retrieval.retriever import search_chunks
 from retrieval.vector_store import build_faiss_index
 
 from app.services.config import get_llm_model, load_runtime_config
+from ingestion.structured_chunks import chunk_structured_pages
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -62,7 +63,10 @@ STRICT EVIDENCE RULES
    describe an uploaded-document passage as library evidence.
 5. If the supplied evidence is insufficient, say so plainly. A missing result is
    not evidence that something does not exist.
-6. Keep the answer focused and readable. Use short paragraphs or bullets.
+6. Tables and equations are supplied verbatim from the uploaded PDF. Preserve
+   table values and equation symbols exactly; never invent table entries or
+   rewrite a formula beyond what the excerpt states.
+7. Keep the answer focused and readable. Use short paragraphs or bullets.
 
 GAP ANALYSIS
 When the user asks about gaps, limitations, or missing evidence, separate the
@@ -86,59 +90,14 @@ def chunk_pages(
     max_chars: int = DOC_CHUNK_CHARS,
     overlap: int = DOC_CHUNK_OVERLAP,
 ) -> list[dict]:
-    """Split extracted pages into overlapping, page-labelled chunks.
+    """Split extracted pages into typed, page-labelled chunks.
 
-    Chunk boundaries prefer paragraph and sentence breaks so retrieved excerpts
-    remain readable. Page numbers come from the extractor and are never guessed.
+    Text chunks keep the historical overlapping page-window behavior and
+    identifiers. Extracted tables are kept as atomic Markdown chunks and
+    equations as verbatim typed chunks, all with page provenance. Page numbers
+    come from the extractor and are never guessed.
     """
-    if max_chars < 200:
-        raise ValueError("max_chars must be at least 200.")
-    if overlap < 0 or overlap >= max_chars:
-        raise ValueError("overlap must be non-negative and smaller than max_chars.")
-
-    chunks: list[dict] = []
-    for page in pages:
-        raw = str(page.get("text") or "")
-        page_number = page.get("page_number")
-        if not raw.strip() or page_number in (None, ""):
-            continue
-
-        text = re.sub(r"[ \t]+", " ", raw)
-        text = re.sub(r"\n{3,}", "\n\n", text).strip()
-        start = 0
-        chunk_index = 0
-        while start < len(text):
-            end = min(start + max_chars, len(text))
-            if end < len(text):
-                window = text[start:end]
-                candidates = [
-                    window.rfind("\n\n"),
-                    window.rfind(". "),
-                    window.rfind("? "),
-                    window.rfind("! "),
-                    window.rfind("; "),
-                ]
-                cut = max(candidates)
-                if cut >= int(max_chars * 0.55):
-                    end = start + cut + 1
-            piece = text[start:end].strip()
-            if piece:
-                chunks.append(
-                    {
-                        "chunk_id": f"doc-p{page_number}-c{chunk_index}",
-                        "page_number": int(page_number),
-                        "chunk_index": chunk_index,
-                        "text": piece,
-                        "source": "Uploaded Document",
-                        "section": "Uploaded PDF",
-                    }
-                )
-                chunk_index += 1
-            if end >= len(text):
-                break
-            next_start = end - overlap
-            start = max(next_start, start + 1)
-    return chunks
+    return chunk_structured_pages(pages, max_chars=max_chars, overlap=overlap)
 
 
 def is_gap_question(question: str) -> bool:
@@ -217,10 +176,13 @@ def build_context_block(doc_hits: list[dict], library_hits: list[dict]) -> str:
         parts = ["UPLOADED DOCUMENT EXCERPTS"]
         for hit in doc_hits:
             page = hit.get("page_number", "unknown")
-            parts.append(
-                f"[Uploaded Document | page {page}]\n"
-                f"{hit.get('text', '')}"
-            )
+            chunk_type = str(
+                hit.get("chunk_type") or hit.get("content_type") or "text"
+            ).lower()
+            label = f"[Uploaded Document | page {page}]"
+            if chunk_type in {"table", "equation"}:
+                label = f"[Uploaded Document | page {page} | {chunk_type.capitalize()}]"
+            parts.append(f"{label}\n{hit.get('text', '')}")
         sections.append("\n\n".join(parts))
 
     if library_hits:
@@ -333,6 +295,50 @@ def _chunk_delta_text(chunk) -> str:
     return content if isinstance(content, str) else ""
 
 
+def _generation_params() -> dict:
+    """Shared bounded generation parameters (configurable, never hard-coded model IDs)."""
+    try:
+        max_tokens = int(os.getenv("GENERATION_MAX_TOKENS", "2000"))
+    except (TypeError, ValueError):
+        max_tokens = 2000
+    max_tokens = min(max(max_tokens, 64), 8000)
+    try:
+        temperature = float(os.getenv("GENERATION_TEMPERATURE", "0.2"))
+    except (TypeError, ValueError):
+        temperature = 0.2
+    temperature = min(max(temperature, 0.0), 2.0)
+    return {"temperature": temperature, "max_tokens": max_tokens}
+
+
+def _generation_timeout() -> float:
+    """Per OpenRouter call timeout (seconds). Bounds a stalled/empty stream."""
+    try:
+        value = float(os.getenv("GENERATION_TIMEOUT_SECONDS", "60"))
+    except (TypeError, ValueError):
+        value = 60.0
+    return min(max(value, 10.0), 600.0)
+
+
+def _request_timeout() -> float:
+    """Overall wall-clock budget for one generation request (seconds)."""
+    try:
+        value = float(os.getenv("REQUEST_TIMEOUT_SECONDS", "120"))
+    except (TypeError, ValueError):
+        value = 120.0
+    return min(max(value, 10.0), 600.0)
+
+
+def _response_is_empty(response: object) -> bool:
+    try:
+        choices = getattr(response, "choices", None)
+        if not choices:
+            return True
+        content = getattr(choices[0].message, "content", None)
+        return not str(content or "").strip()
+    except Exception:
+        return True
+
+
 def generate_answer(
     question: str,
     doc_hits: list[dict],
@@ -369,20 +375,45 @@ def generate_answer(
     )
 
     client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    from app.services.generation_errors import (
+        complete_with_bounded_retries,
+        format_generation_error,
+        reasoning_control_body,
+    )
+
+    params = _generation_params()
+    timeout = _generation_timeout()
+    deadline = time.monotonic() + _request_timeout()
+    reasoning_body = reasoning_control_body()
     try:
-        response = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.2,
-            max_tokens=1200,
+        response = complete_with_bounded_retries(
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=messages,
+                stream=False,
+                timeout=timeout,
+                extra_body=reasoning_body,
+                **params,
+            ),
+            retry_on_empty=True,
+            is_empty=_response_is_empty,
+            deadline=deadline,
         )
+    except TimeoutError:
+        raise RuntimeError(
+            "The answer generation took too long and was stopped. Please retry "
+            "with a shorter question or switch OPENROUTER_MODEL to the free router."
+        ) from None
     except Exception as exc:
-        raise RuntimeError(f"Answer generation failed: {exc}") from exc
+        raise RuntimeError(format_generation_error(exc, model=model)) from exc
     if not response.choices:
         raise RuntimeError("The model returned no choices.")
     content = (response.choices[0].message.content or "").strip()
     if not content:
-        raise RuntimeError("The model returned an empty response.")
+        raise RuntimeError(
+            "The model returned an empty response. It may have spent its token "
+            "budget on internal reasoning; retry or switch OPENROUTER_MODEL."
+        )
     return content
 
 
@@ -420,56 +451,148 @@ def generate_answer_stream(
     )
 
     client = OpenAI(api_key=api_key, base_url=OPENROUTER_BASE_URL)
+    from app.services.generation_errors import (
+        format_generation_error,
+        reasoning_control_body,
+        stream_text_with_bounded_retries,
+    )
+
+    params = _generation_params()
+    timeout = _generation_timeout()
+    deadline = time.monotonic() + _request_timeout()
+    reasoning_body = reasoning_control_body()
+    yielded = False
     try:
-        stream = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=0.2,
-            max_tokens=1200,
-            stream=True,
-        )
-        yielded = False
-        for chunk in stream:
-            text = _chunk_delta_text(chunk)
-            if text:
-                yielded = True
-                yield text
+        for text in stream_text_with_bounded_retries(
+            lambda: client.chat.completions.create(
+                model=model,
+                messages=messages,
+                stream=True,
+                timeout=timeout,
+                extra_body=reasoning_body,
+                **params,
+            ),
+            _chunk_delta_text,
+            retry_on_empty=True,
+            deadline=deadline,
+        ):
+            yielded = True
+            yield text
+    except TimeoutError:
+        raise RuntimeError(
+            "The answer generation took too long and was stopped. Please retry "
+            "with a shorter question or switch OPENROUTER_MODEL to the free router."
+        ) from None
     except Exception as exc:
-        raise RuntimeError(f"Answer generation failed: {exc}") from exc
+        raise RuntimeError(format_generation_error(exc, model=model)) from exc
     if not yielded:
-        raise RuntimeError("The model returned an empty response.")
+        raise RuntimeError(
+            "The model returned an empty response. It may have spent its token "
+            "budget on internal reasoning; retry or switch OPENROUTER_MODEL."
+        )
 
 
 def source_record(hit: dict, *, uploaded: bool) -> dict:
     """Build a display-safe source record from a retrieval hit."""
-    text = str(hit.get("text") or "")
+    text = str(hit.get("text") or hit.get("excerpt") or "")
+    if not uploaded and hit.get("origin") == "external_provider":
+        provider = str(hit.get("provider") or "external provider")
+        title = hit.get("title") or "Untitled"
+        year = hit.get("publication_year") or hit.get("year")
+        availability = hit.get("availability")
+        if availability not in {"metadata_only", "abstract", "full_text"}:
+            availability = "abstract" if text.strip() else "metadata_only"
+        elif availability == "full_text":
+            availability = "abstract" if text.strip() else "metadata_only"
+        label = f"External source · {provider} · {title}"
+        if year:
+            label += f" · {year}"
+        return {
+            "source": "External Source",
+            "label": label,
+            "page_number": None,
+            "page": None,
+            "title": title,
+            "authors": hit.get("authors") or [],
+            "venue": hit.get("venue") or hit.get("journal"),
+            "publication_year": year,
+            "year": year,
+            "doc_id": hit.get("doc_id"),
+            "chunk_id": hit.get("chunk_id"),
+            "doi": hit.get("doi"),
+            "url": hit.get("url"),
+            "section": hit.get("section") or ("External abstract" if text.strip() else "External metadata"),
+            "text": text,
+            "excerpt": text,
+            "similarity_score": None,
+            "origin": "external_provider",
+            "availability": availability,
+            "provider": provider,
+            "providers": hit.get("providers") or [provider],
+            "provider_ids": hit.get("provider_ids") or {},
+            "retrieved_at": hit.get("retrieved_at"),
+            "source_type": hit.get("source_type"),
+        }
     if uploaded:
         page = hit.get("page_number")
-        return {
+        chunk_type = str(
+            hit.get("chunk_type") or hit.get("content_type") or "text"
+        ).lower()
+        if chunk_type not in {"text", "table", "equation"}:
+            chunk_type = "text"
+        record = {
             "source": "Uploaded Document",
             "label": f"Uploaded document · p. {page}",
             "page_number": page,
+            "page": page,
             "title": hit.get("title") or "",
+            "authors": hit.get("authors") or [],
             "doc_id": hit.get("doc_id"),
             "chunk_id": hit.get("chunk_id"),
             "doi": hit.get("doi"),
             "section": hit.get("section") or "Uploaded PDF",
             "text": text,
             "similarity_score": hit.get("similarity_score"),
+            "origin": "uploaded_document",
+            "availability": "full_text",
+            "provider": "uploaded_pdf",
+            "source_type": "uploaded_pdf",
+            "chunk_type": chunk_type,
+            "content_type": chunk_type,
         }
+        if isinstance(hit.get("provenance"), dict):
+            record["provenance"] = dict(hit["provenance"])
+        return record
     title = hit.get("title") or "Untitled"
     year = hit.get("publication_year") or "Year not available"
+    source_type = hit.get("source_type")
+    if source_type == "abstract":
+        availability = "abstract"
+    elif text.strip():
+        availability = "full_text"
+    else:
+        availability = "metadata_only"
     return {
         "source": "Local Research Library",
         "label": f"Local Research Library · {title} · {year}",
         "page_number": None,
+        "page": None,
         "title": title,
+        "authors": hit.get("authors") or [],
+        "venue": hit.get("venue") or hit.get("journal"),
+        "publication_year": hit.get("publication_year"),
+        "year": hit.get("publication_year"),
         "doc_id": hit.get("doc_id"),
         "chunk_id": hit.get("chunk_id"),
         "doi": hit.get("doi"),
+        "url": hit.get("url"),
         "section": hit.get("section") or "Section not available",
         "text": text,
         "similarity_score": hit.get("similarity_score"),
+        "origin": "local_library",
+        "availability": availability,
+        "provider": "local_library",
+        "source_type": source_type,
     }
 
 

@@ -13,20 +13,25 @@ from app.services.config import get_index_path, load_runtime_config
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 
-@st.cache_resource(show_spinner="Loading FAISS index...")
 def get_index_and_chunks(index_path: Optional[str] = None):
-    """Load the FAISS index and chunk metadata, cached across reruns."""
-    load_runtime_config()
-    if index_path is None:
-        configured = get_index_path()
-        resolved = Path(configured)
-        if not resolved.is_absolute():
-            resolved = PROJECT_ROOT / resolved
-        index_path = str(resolved)
+    """Load the FAISS index and chunk metadata, cached per resolved path.
 
+    The active index path is resolved before caching (pointer-aware), so a
+    promoted index version becomes usable on the next query without a restart
+    while previously loaded versions stay cached by their own path.
+    """
+    load_runtime_config()
+    resolved = Path(index_path) if index_path else Path(get_index_path())
+    if not resolved.is_absolute():
+        resolved = PROJECT_ROOT / resolved
+    return _load_index_cached(str(resolved))
+
+
+@st.cache_resource(show_spinner=False)
+def _load_index_cached(index_path: str):
     try:
-        index, chunks = load_vector_store(str(index_path))
-        return index, chunks, str(index_path)
+        index, chunks = load_vector_store(index_path)
+        return index, chunks, index_path
     except FileNotFoundError as e:
         raise RuntimeError(
             f"Index not found at {index_path}. Please ensure the index exists."
@@ -35,7 +40,7 @@ def get_index_and_chunks(index_path: Optional[str] = None):
         raise RuntimeError(f"Failed to load vector store: {e}") from e
 
 
-@st.cache_resource(show_spinner="Initializing embedding client...")
+@st.cache_resource(show_spinner=False)
 def get_embedding_client():
     """Initialize and cache the embedding client."""
     load_runtime_config()
