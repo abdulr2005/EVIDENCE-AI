@@ -57,10 +57,22 @@ def _render_prediction_group(title: str, label: str, results: list[dict]):
     for index, result in enumerate(results, 1):
         needs_review = result.get("verification_status") == "needs_review"
         if needs_review:
-            status_text = (
-                f"{label} · needs review · not sent to DeBERTa "
-                "(relevance could not be confirmed)"
-            )
+            label_source = result.get("label_source")
+            if label_source == "comparative_gate":
+                status_text = (
+                    f"{label} · needs review · comparator missing "
+                    f"({result.get('gate_reason') or 'cannot support comparison'})"
+                )
+            elif label_source == "deberta_threshold_gate":
+                status_text = (
+                    f"{label} · needs review · uncertain model output "
+                    f"({result.get('gate_reason') or 'routed to NEI'})"
+                )
+            else:
+                status_text = (
+                    f"{label} · needs review · not sent to DeBERTa "
+                    "(relevance could not be confirmed)"
+                )
         else:
             raw_confidence = float(result.get("confidence", 0.0))
             calibrated_confidence = result.get("calibrated_confidence")
