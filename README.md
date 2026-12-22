@@ -351,3 +351,13 @@ Use outputs as research assistance, not as a substitute for reading the source p
 ## Academic disclaimer
 
 This repository is an academic project and its outputs are experimental. Retrieval coverage, extraction quality, external metadata, and passage-level model predictions may be incomplete or incorrect. No medical, legal, policy, or other professional advice is provided, and no claim should be treated as established solely because the application assigns a label, returns a source card, or produces a generated answer.
+
+---
+
+## License
+
+This project is licensed under the MIT License.
+
+Copyright (c) 2026 Abdelrahman Mohamed Elsayed Elissawi
+
+See the [LICENSE](LICENSE) file for details.
